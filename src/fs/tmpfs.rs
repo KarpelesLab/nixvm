@@ -13,7 +13,9 @@
 //! several names can share one file — real hard links (`link(2)`), with
 //! `st_nlink` counting the names and the file freed when the last name goes.
 //! (`git clone` of a local repository verifies that its hard-linked objects
-//! report the source's inode; a copy-on-"link" fails that check.)
+//! report the source's inode; a copy-on-"link" fails that check.) Symlinks,
+//! FIFOs and sockets are inodes as well, in `TmpFs::specials`: they too can
+//! have several names.
 
 use std::collections::BTreeMap;
 use std::io;
@@ -412,19 +414,50 @@ enum Node {
         subdirs: u32,
     },
     /// A regular file: its inode in `TmpFs::files`.
-    File {
-        ino: u64,
-    },
+    File { ino: u64 },
+    /// A FIFO, a socket or a symlink: its inode in `TmpFs::specials`.
+    Special { ino: u64 },
+}
+
+/// The inode of a node that is neither a directory nor a regular file,
+/// shared by every name hard-linked to it.
+#[derive(Debug)]
+struct Special {
+    meta: Meta,
+    what: What,
+    /// How many path entries name this inode (`st_nlink`).
+    links: u32,
+}
+
+#[derive(Debug)]
+enum What {
     /// A FIFO, or (`socket`) the name a bound `AF_UNIX` socket made.
     Fifo {
-        meta: Meta,
         mode: u32,
         socket: bool,
     },
     Symlink {
-        meta: Meta,
         target: String,
     },
+}
+
+impl Special {
+    /// What this inode holds charged against the filesystem's quota.
+    fn cost(&self) -> u64 {
+        let target = match &self.what {
+            What::Fifo { .. } => 0,
+            What::Symlink { target } => target.len() as u64,
+        };
+        target + xattr_cost(&self.meta)
+    }
+
+    fn kind(&self) -> NodeKind {
+        match self.what {
+            What::Fifo { socket: true, .. } => NodeKind::Socket,
+            What::Fifo { .. } => NodeKind::Fifo,
+            What::Symlink { .. } => NodeKind::Symlink,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -438,6 +471,8 @@ pub struct TmpFs {
     nodes: BTreeMap<String, Node>,
     /// Regular-file inodes by inode number.
     files: BTreeMap<u64, FileData>,
+    /// The inodes of symlinks, FIFOs and sockets by inode number.
+    specials: BTreeMap<u64, Special>,
     next_inode: u64,
     /// What file data, names and attributes are charged to.
     quota: Arc<Quota>,
@@ -476,6 +511,7 @@ impl TmpFs {
             pages: None,
             nodes,
             files: BTreeMap::new(),
+            specials: BTreeMap::new(),
             next_inode: 2,
             quota: Quota::unlimited(),
         }
@@ -493,7 +529,7 @@ impl TmpFs {
     }
 
     /// Every node as a snapshot records it (docs/snapshot.md), and the next
-    /// inode number: a regular file's node per name (hard links share an
+    /// inode number: a node per name (hard links share an
     /// `ino`), its contents to be had from [`Self::snapshot_pages`]. Inode
     /// numbers are kept, since a program may hold them (`st_ino`).
     pub fn snapshot_nodes(&self) -> Result<(Vec<crate::snapshot::image::FsNode>, u64), String> {
@@ -527,13 +563,19 @@ impl TmpFs {
         for (path, n) in &self.nodes {
             out.push(match n {
                 Node::Dir { meta, mode, .. } => node(path, "dir", meta, *mode),
-                Node::Fifo { meta, mode, socket } => {
-                    node(path, if *socket { "socket" } else { "fifo" }, meta, *mode)
+                Node::Special { ino } => {
+                    let s = self.specials.get(ino).ok_or("a dangling tmpfs inode")?;
+                    match &s.what {
+                        What::Fifo { mode, socket } => {
+                            let kind = if *socket { "socket" } else { "fifo" };
+                            node(path, kind, &s.meta, *mode)
+                        }
+                        What::Symlink { target } => FsNode {
+                            target: target.clone(),
+                            ..node(path, "symlink", &s.meta, 0o777)
+                        },
+                    }
                 }
-                Node::Symlink { meta, target } => FsNode {
-                    target: target.clone(),
-                    ..node(path, "symlink", meta, 0o777)
-                },
                 Node::File { ino } => {
                     let f = self.files.get(ino).ok_or("a dangling tmpfs inode")?;
                     // A shared-memory file's contents are in its page store
@@ -606,15 +648,24 @@ impl TmpFs {
                     mode: n.mode,
                     subdirs: 0,
                 },
-                "fifo" | "socket" => Node::Fifo {
-                    meta: meta(n),
-                    mode: n.mode,
-                    socket: n.kind == "socket",
-                },
-                "symlink" => Node::Symlink {
-                    meta: meta(n),
-                    target: n.target.clone(),
-                },
+                "fifo" | "socket" | "symlink" => {
+                    let special = fs.specials.entry(n.ino).or_insert_with(|| Special {
+                        meta: meta(n),
+                        what: if n.kind == "symlink" {
+                            What::Symlink {
+                                target: n.target.clone(),
+                            }
+                        } else {
+                            What::Fifo {
+                                mode: n.mode,
+                                socket: n.kind == "socket",
+                            }
+                        },
+                        links: 0,
+                    });
+                    special.links += 1;
+                    Node::Special { ino: n.ino }
+                }
                 "file" => {
                     if let Some(f) = fs.files.get_mut(&n.ino) {
                         f.links += 1;
@@ -786,21 +837,40 @@ impl TmpFs {
         ino
     }
 
-    /// The metadata of the node at `rel` (a regular file's lives in its inode).
+    /// Make a symlink, FIFO or socket of one name, `rel`.
+    fn new_special(&mut self, rel: &str, meta: Meta, what: What) -> io::Result<()> {
+        let ino = meta.inode;
+        let special = Special {
+            meta,
+            what,
+            links: 1,
+        };
+        let cost = special.cost();
+        if !self.quota.try_charge(cost) {
+            return Err(enospc());
+        }
+        if let Err(e) = self.insert_node(rel, Node::Special { ino }) {
+            self.quota.release(cost);
+            return Err(e);
+        }
+        self.specials.insert(ino, special);
+        Ok(())
+    }
+
+    /// The metadata of the node at `rel` (a directory's own, any other's in
+    /// its inode).
     fn meta_of(&self, rel: &str) -> Option<&Meta> {
         match self.nodes.get(rel)? {
-            Node::Dir { meta, .. } | Node::Fifo { meta, .. } | Node::Symlink { meta, .. } => {
-                Some(meta)
-            }
+            Node::Dir { meta, .. } => Some(meta),
+            Node::Special { ino } => self.specials.get(ino).map(|s| &s.meta),
             Node::File { ino } => self.files.get(ino).map(|f| &f.meta),
         }
     }
 
     fn meta_of_mut(&mut self, rel: &str) -> Option<&mut Meta> {
         match self.nodes.get_mut(rel)? {
-            Node::Dir { meta, .. } | Node::Fifo { meta, .. } | Node::Symlink { meta, .. } => {
-                Some(meta)
-            }
+            Node::Dir { meta, .. } => Some(meta),
+            Node::Special { ino } => self.specials.get_mut(ino).map(|s| &mut s.meta),
             Node::File { ino } => self.files.get_mut(ino).map(|f| &mut f.meta),
         }
     }
@@ -813,13 +883,13 @@ impl TmpFs {
         }
     }
 
-    /// What the path entry `rel` holding `node` costs. A regular file's data and
-    /// attributes belong to its inode (see [`FileData::cost`]).
+    /// What the path entry `rel` holding `node` costs. What isn't a
+    /// directory's belongs to its inode (see [`FileData::cost`],
+    /// [`Special::cost`]).
     fn node_cost(rel: &str, node: &Node) -> u64 {
         let contents = match node {
-            Node::File { .. } => 0,
-            Node::Dir { meta, .. } | Node::Fifo { meta, .. } => xattr_cost(meta),
-            Node::Symlink { meta, target } => target.len() as u64 + xattr_cost(meta),
+            Node::File { .. } | Node::Special { .. } => 0,
+            Node::Dir { meta, .. } => xattr_cost(meta),
         };
         NODE_OVERHEAD + rel.len() as u64 + contents
     }
@@ -866,8 +936,8 @@ impl TmpFs {
         self.subtree(rel).next().is_none()
     }
 
-    /// Drop the path entry `rel`, releasing a regular file's inode when it was
-    /// the last name.
+    /// Drop the path entry `rel`, releasing its inode when it was the last
+    /// name.
     fn remove_entry(&mut self, rel: &str) {
         let Some(node) = self.nodes.remove(rel) else {
             return;
@@ -876,12 +946,24 @@ impl TmpFs {
         if matches!(node, Node::Dir { .. }) {
             self.count_subdir(Self::parent_of(rel), -1);
         }
-        if let Node::File { ino } = node
-            && let Some(f) = self.files.get_mut(&ino)
-        {
-            f.links -= 1;
-            if f.links == 0 {
-                self.files.remove(&ino);
+        match node {
+            Node::Dir { .. } => {}
+            Node::File { ino } => {
+                if let Some(f) = self.files.get_mut(&ino) {
+                    f.links -= 1;
+                    if f.links == 0 {
+                        self.files.remove(&ino);
+                    }
+                }
+            }
+            Node::Special { ino } => {
+                if let Some(s) = self.specials.get_mut(&ino) {
+                    s.links -= 1;
+                    if s.links == 0 {
+                        self.quota.release(s.cost());
+                        self.specials.remove(&ino);
+                    }
+                }
             }
         }
     }
@@ -902,15 +984,14 @@ impl TmpFs {
     }
 
     /// What `readdir` says of the entry at `path`.
-    fn dir_entry(path: &str, node: &Node) -> DirEntry {
+    fn dir_entry(&self, path: &str, node: &Node) -> DirEntry {
         let (kind, inode) = match node {
             Node::Dir { meta, .. } => (NodeKind::Dir, meta.inode),
             Node::File { ino } => (NodeKind::File, *ino),
-            Node::Fifo {
-                meta, socket: true, ..
-            } => (NodeKind::Socket, meta.inode),
-            Node::Fifo { meta, .. } => (NodeKind::Fifo, meta.inode),
-            Node::Symlink { meta, .. } => (NodeKind::Symlink, meta.inode),
+            Node::Special { ino } => {
+                let kind = self.specials.get(ino).map(Special::kind);
+                (kind.unwrap_or(NodeKind::Fifo), *ino)
+            }
         };
         DirEntry {
             name: Self::base_name(path).to_string(),
@@ -1019,7 +1100,12 @@ impl MountFs for TmpFs {
     }
 
     fn attach_quota(&mut self, quota: &Arc<Quota>) {
-        let nodes: u64 = self.nodes.iter().map(|(k, n)| Self::node_cost(k, n)).sum();
+        let nodes: u64 = self
+            .nodes
+            .iter()
+            .map(|(k, n)| Self::node_cost(k, n))
+            .chain(self.specials.values().map(Special::cost))
+            .sum();
         self.quota.release(nodes);
         quota.force_charge(nodes);
         for f in self.files.values_mut() {
@@ -1057,12 +1143,16 @@ impl MountFs for TmpFs {
                 blocks = Some(pages * (PAGE / 512));
                 (NodeKind::File, S_IFREG | (f.mode & 0o7777), size, f.links)
             }
-            Node::Fifo {
-                mode, socket: true, ..
-            } => (NodeKind::Socket, S_IFSOCK | (mode & 0o7777), 0, 1),
-            Node::Fifo { mode, .. } => (NodeKind::Fifo, S_IFIFO | (mode & 0o7777), 0, 1),
-            Node::Symlink { target, .. } => {
-                (NodeKind::Symlink, S_IFLNK | 0o777, target.len() as u64, 1)
+            Node::Special { ino } => {
+                let s = self.specials.get(ino)?;
+                let (mode, size) = match &s.what {
+                    What::Fifo { mode, socket } => {
+                        let fmt = if *socket { S_IFSOCK } else { S_IFIFO };
+                        (fmt | (mode & 0o7777), 0)
+                    }
+                    What::Symlink { target } => (S_IFLNK | 0o777, target.len() as u64),
+                };
+                (s.kind(), mode, size, s.links)
             }
         };
         let meta = self.meta_of_mut(rel)?;
@@ -1181,7 +1271,7 @@ impl MountFs for TmpFs {
                     from = std::ops::Bound::Included(format!("{}0", &path[..base + i]));
                     continue 'scan;
                 }
-                out.push(Self::dir_entry(path, node));
+                out.push(self.dir_entry(path, node));
             }
             break;
         }
@@ -1266,31 +1356,19 @@ impl MountFs for TmpFs {
         }
         let dir = self.may_create_in(rel)?;
         let now = Time::now();
-        let node = if is_fifo {
+        let mode = mode & 0o7777;
+        if is_fifo {
             let meta = self.new_meta(now, dir);
-            Node::Fifo {
-                meta,
-                mode: mode & 0o7777,
-                socket,
-            }
+            self.new_special(rel, meta, What::Fifo { mode, socket })?;
         } else {
-            Node::File {
-                ino: self.new_file(mode & 0o7777, now, dir),
-            }
-        };
-        let ino = match node {
-            Node::File { ino } => Some(ino),
-            _ => None,
-        };
-        let inserted = self.insert_node(rel, node);
-        match (&inserted, ino) {
-            (Err(_), Some(ino)) => {
+            let ino = self.new_file(mode, now, dir);
+            if let Err(e) = self.insert_node(rel, Node::File { ino }) {
                 self.files.remove(&ino);
+                return Err(e);
             }
-            (Ok(()), _) => self.dir_changed(rel, now),
-            (Err(_), None) => {}
         }
-        inserted
+        self.dir_changed(rel, now);
+        Ok(())
     }
 
     fn unlink(&mut self, rel: &str) -> io::Result<()> {
@@ -1393,10 +1471,11 @@ impl MountFs for TmpFs {
                     f.mode = (f.mode & !0o7777) | (mode & 0o7777);
                 }
             }
-            Some(Node::Fifo { mode: m, .. } | Node::Dir { mode: m, .. }) => {
-                *m = (*m & !0o7777) | (mode & 0o7777);
-            }
-            Some(Node::Symlink { .. }) => return Ok(()),
+            Some(Node::Dir { mode: m, .. }) => *m = (*m & !0o7777) | (mode & 0o7777),
+            Some(Node::Special { ino }) => match self.specials.get_mut(ino).map(|s| &mut s.what) {
+                Some(What::Fifo { mode: m, .. }) => *m = (*m & !0o7777) | (mode & 0o7777),
+                _ => return Ok(()),
+            },
             None => return Err(enoent()),
         }
         if let Some(meta) = self.meta_of_mut(rel) {
@@ -1482,10 +1561,10 @@ impl MountFs for TmpFs {
         let dir = self.may_create_in(linkpath)?;
         let now = Time::now();
         let meta = self.new_meta(now, dir);
-        self.insert_node(
+        self.new_special(
             linkpath,
-            Node::Symlink {
-                meta,
+            meta,
+            What::Symlink {
                 target: target.to_string(),
             },
         )?;
@@ -1497,20 +1576,22 @@ impl MountFs for TmpFs {
     /// `vfs_readlink`): the kernel says so with [`Self::accessed`].
     fn readlink(&mut self, rel: &str) -> io::Result<String> {
         match self.nodes.get(rel) {
-            Some(Node::Symlink { target, .. }) => Ok(target.clone()),
-            Some(_) => Err(io::Error::from_raw_os_error(22)), // EINVAL
+            Some(Node::Special { ino }) => match self.specials.get(ino).map(|s| &s.what) {
+                Some(What::Symlink { target }) => Ok(target.clone()),
+                _ => Err(einval()),
+            },
+            Some(_) => Err(einval()),
             None => Err(enoent()),
         }
     }
 
-    /// A real hard link: `new_rel` names the same inode as `old_rel`. Only
-    /// regular files are inodes here; a directory is `EPERM` (as on Linux),
-    /// and a FIFO or symlink is `EOPNOTSUPP` (the kernel then recreates it).
+    /// A real hard link: `new_rel` names the same inode as `old_rel`,
+    /// whatever it is but a directory (`EPERM`, as on Linux).
     fn link(&mut self, old_rel: &str, new_rel: &str) -> io::Result<()> {
-        let ino = match self.nodes.get(old_rel) {
-            Some(Node::File { ino }) => *ino,
+        let node = match self.nodes.get(old_rel) {
+            Some(Node::File { ino }) => Node::File { ino: *ino },
+            Some(Node::Special { ino }) => Node::Special { ino: *ino },
             Some(Node::Dir { .. }) => return Err(eperm()),
-            Some(_) => return Err(io::Error::from_raw_os_error(95)), // EOPNOTSUPP
             None => return Err(enoent()),
         };
         self.require_parent(new_rel)?;
@@ -1518,13 +1599,20 @@ impl MountFs for TmpFs {
             return Err(eexist());
         }
         // As `vfs_link`: not to an immutable or append-only file.
-        flags::may_change(self.files.get(&ino).map_or(0, |f| f.meta.flags))?;
+        flags::may_change(self.meta_of(old_rel).map_or(0, |m| m.flags))?;
         self.may_create_in(new_rel)?;
-        self.insert_node(new_rel, Node::File { ino })?;
+        self.insert_node(new_rel, node)?;
+        let links = match self.nodes.get(new_rel) {
+            Some(Node::File { ino }) => self.files.get_mut(ino).map(|f| &mut f.links),
+            Some(Node::Special { ino }) => self.specials.get_mut(ino).map(|s| &mut s.links),
+            _ => None,
+        };
+        if let Some(links) = links {
+            *links += 1;
+        }
         let now = Time::now();
-        if let Some(f) = self.files.get_mut(&ino) {
-            f.links += 1;
-            f.meta.changed(now);
+        if let Some(meta) = self.meta_of_mut(new_rel) {
+            meta.changed(now);
         }
         self.dir_changed(new_rel, now);
         Ok(())
@@ -1545,8 +1633,10 @@ impl MountFs for TmpFs {
         };
         // Renaming one name of a file onto another name of the same file is
         // a successful no-op (POSIX), leaving both names.
-        if let (Some(Node::File { ino: a }), Some(Node::File { ino: b })) =
-            (self.nodes.get(from), self.nodes.get(to))
+        if let (
+            Some(Node::File { ino: a } | Node::Special { ino: a }),
+            Some(Node::File { ino: b } | Node::Special { ino: b }),
+        ) = (self.nodes.get(from), self.nodes.get(to))
             && a == b
         {
             return Ok(());
@@ -2386,5 +2476,41 @@ mod tests {
         fs.unlink("b").unwrap();
         fs.unlink("c").unwrap();
         assert!(fs.files.is_empty());
+    }
+
+    /// A symlink, a FIFO and a socket too, across a snapshot as well.
+    #[test]
+    fn hard_links_of_what_is_no_file_share_one_inode() {
+        let (mut fs, quota) = limited(u64::MAX);
+        let empty = quota.used();
+        fs.symlink("target", "l").unwrap();
+        fs.mknod("p", S_IFIFO | 0o600).unwrap();
+        fs.mknod("s", S_IFSOCK | 0o600).unwrap();
+        for (a, b) in [("l", "l2"), ("p", "p2"), ("s", "s2")] {
+            fs.setxattr(a, "user.a", b"value").unwrap();
+            fs.link(a, b).unwrap();
+        }
+        let (nodes, next) = fs.snapshot_nodes().unwrap();
+        let mut back = TmpFs::from_snapshot(&nodes, next).unwrap();
+        for fs in [&mut fs, &mut back] {
+            for (a, b) in [("l", "l2"), ("p", "p2"), ("s", "s2")] {
+                let (sa, sb) = (fs.stat(a).unwrap(), fs.stat(b).unwrap());
+                assert_eq!((sa.inode, sa.kind), (sb.inode, sb.kind), "{a}");
+                assert_eq!((sa.nlink, sb.nlink), (2, 2), "{a}");
+                // What's done to one name is done to the other.
+                fs.set_owner(b, Some(7), None).unwrap();
+                assert_eq!(fs.stat(a).unwrap().uid, 7, "{a}");
+                // One renamed onto the other: both stay.
+                fs.rename(a, b).unwrap();
+                fs.unlink(a).unwrap();
+                assert_eq!(fs.stat(b).unwrap().nlink, 1, "{a}");
+            }
+            assert_eq!(fs.readlink("l2").unwrap(), "target");
+            for b in ["l2", "p2", "s2"] {
+                fs.unlink(b).unwrap();
+            }
+            assert!(fs.specials.is_empty());
+        }
+        assert_eq!(quota.used(), empty);
     }
 }

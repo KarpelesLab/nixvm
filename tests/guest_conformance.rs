@@ -89,6 +89,7 @@ const PROGRAMS: &[&str] = &[
     "sigmap",
     "dir_remove",
     "open_files",
+    "same_file",
 ];
 
 /// i386 programs (`gcc -m32 -static`), which the VM runs as ELFCLASS32
@@ -1006,16 +1007,30 @@ fn file_times_and_flags_in_a_host_directory_are_the_hosts() {
 /// (`tests/guest/open_files.c`, in a `/work` of its own).
 #[test]
 fn open_files_in_a_host_directory_are_their_files() {
+    passes_in_a_host_directory("open_files", &["/work"]);
+}
+
+/// A file in a host directory is one, however it's reached
+/// (`tests/guest/same_file.c`).
+#[test]
+fn a_file_in_a_host_directory_is_one_however_it_is_reached() {
+    passes_in_a_host_directory("same_file", &["/work"]);
+}
+
+/// `program` passes on both backends with an empty host directory at `/work`,
+/// and leaves nothing there.
+fn passes_in_a_host_directory(program: &str, args: &[&str]) {
     let Some(root) = built() else { return };
-    let work = Path::new(env!("CARGO_TARGET_TMPDIR")).join("open_files_work");
+    let work = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{program}_work"));
     for backend in [None, Some("1")] {
         let _ = std::fs::remove_dir_all(&work);
         std::fs::create_dir_all(&work).unwrap();
         let mut cmd = Command::new("timeout");
         cmd.args(["--foreground", "120"])
             .arg(env!("CARGO_BIN_EXE_run-elf-x86"))
-            .arg(root.join("open_files"))
-            .args(["open_files", "/work"])
+            .arg(root.join(program))
+            .arg(program)
+            .args(args)
             .current_dir(&work)
             .env("NIXVM_ROOT", root)
             .env_remove("NIXVM_CPUS")
