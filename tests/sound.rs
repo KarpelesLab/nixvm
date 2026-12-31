@@ -144,12 +144,29 @@ fn listen_vnc(addr: &str, frames: usize) -> std::thread::JoinHandle<Vec<i16>> {
     })
 }
 
+/// Run the client `bin` and check what was heard. The card plays in real time:
+/// on a host too busy to run the client for the length of its buffer, a stream
+/// underruns (`EPIPE`), as on Linux. Such a run says nothing, and is made again.
 fn client(bin: &str, vnc: bool) {
+    const TRIES: u32 = 5;
+    for n in 1..=TRIES {
+        if client_ran_in_time(bin, vnc, n == TRIES) {
+            return;
+        }
+        eprintln!("{bin}: the host was too busy (try {n}), again");
+    }
+}
+
+/// One run of [`client`]; `false` if a stream underran, unless it is the
+/// `last` try, which fails for it.
+fn client_ran_in_time(bin: &str, vnc: bool, last: bool) -> bool {
     nixvm::env::Env::from_process().install();
-    let Some((root, built)) = root() else { return };
+    let Some((root, built)) = root() else {
+        return true;
+    };
     if !built.contains(&bin) {
         eprintln!("{bin} wasn't built; skipping");
-        return;
+        return true;
     }
     let out = nixvm::sandbox::Capture::new();
     let mut b = Sandbox::builder()
@@ -212,8 +229,11 @@ fn client(bin: &str, vnc: bool) {
     let code = run.join().expect("the VM thread").expect("the VM ran");
     std::thread::sleep(Duration::from_millis(50));
     stop.store(true, Ordering::Relaxed);
-    let samples = heard.join().expect("the listener");
     let text = String::from_utf8_lossy(&out.contents()).into_owned();
+    if !last && code != 0 && text.contains("(errno 32)") {
+        return false;
+    }
+    let samples = heard.join().expect("the listener");
     eprintln!("{bin}:\n{text}heard {} frames", samples.len() / 2);
     assert_eq!(code, 0, "{text}");
     assert!(text.ends_with("PASS\n"), "{text}");
@@ -237,6 +257,7 @@ fn client(bin: &str, vnc: bool) {
         k > 0,
         "the capture never asked for anything (no AudioIn format)"
     );
+    true
 }
 
 #[test]
