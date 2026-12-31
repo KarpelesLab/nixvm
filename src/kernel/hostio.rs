@@ -720,13 +720,26 @@ mod tests {
         }
     }
 
+    /// What `s` answers a read, issued again while the host read is out (as a
+    /// blocked task's is): on a busy host the helper may take a while.
+    fn answer(s: &HostStdin, max: usize) -> HostRead {
+        for _ in 0..5000 {
+            let got = s.read(max, &|| false);
+            if got != HostRead::Pending {
+                return got;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        HostRead::Pending
+    }
+
     #[test]
     fn ready_data_is_read_in_place_and_never_ahead() {
         let s = HostStdin::new(Box::new(std::io::Cursor::new(b"hello world".to_vec())));
-        assert_eq!(s.read(5, &|| false), HostRead::Data(b"hello".to_vec()));
+        assert_eq!(answer(&s, 5), HostRead::Data(b"hello".to_vec()));
         assert_eq!(s.unread(), b"");
-        assert_eq!(s.read(64, &|| false), HostRead::Data(b" world".to_vec()));
-        assert_eq!(s.read(64, &|| false), HostRead::Eof);
+        assert_eq!(answer(&s, 64), HostRead::Data(b" world".to_vec()));
+        assert_eq!(answer(&s, 64), HostRead::Eof);
     }
 
     #[test]
@@ -766,8 +779,8 @@ mod tests {
         let s = HostStdin::new(Box::new(std::io::Cursor::new(b"cd".to_vec())));
         s.preload(b"ab");
         assert_eq!(s.unread(), b"ab");
-        assert_eq!(s.read(8, &|| false), HostRead::Data(b"ab".to_vec()));
-        assert_eq!(s.read(8, &|| false), HostRead::Data(b"cd".to_vec()));
+        assert_eq!(answer(&s, 8), HostRead::Data(b"ab".to_vec()));
+        assert_eq!(answer(&s, 8), HostRead::Data(b"cd".to_vec()));
     }
 
     #[cfg(any(unix, nixvm_linux))]

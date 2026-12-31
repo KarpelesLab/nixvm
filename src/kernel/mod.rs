@@ -17336,7 +17336,7 @@ mod tests {
     }
 
     #[test]
-    fn smp_in_place_servicing_is_correct_and_deterministic() {
+    fn smp_in_place_servicing_is_correct() {
         // A program that forks several children interleaved with runs of
         // syscalls, so under the SMP scheduler each worker services many
         // syscalls *in place* (no per-syscall main-thread hand-off) while the
@@ -17350,9 +17350,10 @@ mod tests {
             NR_GETPID, NR_CLONE, NR_GETPID, NR_GETPID, NR_CLONE, NR_GETPID, NR_GETPID, NR_GETPID,
             NR_CLONE, NR_GETPID, NR_GETPID, NR_GETPID,
         ];
-        // Run to completion and report (pid-1 exit code, number of tasks the
-        // process table ended up holding) — both are deterministic functions of
-        // the (deterministic) fork schedule, independent of CPU count.
+        // Run until pid 1 ends and report its exit code and how many tasks the
+        // process table held by then: the three it forked at least, and, as
+        // each child goes on with the script and its forks, up to 2^3 in all,
+        // by how far the children got meanwhile on the other CPUs.
         let run_with = |ncpus: usize| {
             let mut k = kernel_only();
             k.set_ncpus(ncpus);
@@ -17361,14 +17362,12 @@ mod tests {
             let tasks = k.shared.lock().unwrap().procs.iter().flatten().count();
             (code, tasks)
         };
-        let expected = run_with(1);
-        assert_eq!(expected.1, 4, "three clones produce four tasks total");
+        let (expected, tasks) = run_with(1);
+        assert_eq!(tasks, 4, "on one CPU pid 1 is through before its children");
         for _ in 0..50 {
-            assert_eq!(
-                run_with(4),
-                expected,
-                "SMP in-place servicing agrees with serial on every run"
-            );
+            let (code, tasks) = run_with(4);
+            assert_eq!(code, expected, "SMP agrees with serial on every run");
+            assert!((4..=8).contains(&tasks), "{tasks} tasks");
         }
     }
 
@@ -18122,17 +18121,26 @@ mod tests {
         let (mut k, mut mem, mut v, mut cx) = setup();
         k.set_stdin(Box::new(std::io::Cursor::new(b"piped".to_vec())));
         let buf = 0x1_0000;
-        assert_eq!(
-            call(
+        let mut read = || {
+            cx.block = false;
+            let r = call(
                 &k,
                 &mut cx,
                 &mut mem,
                 &mut v,
                 Sysno::Read,
-                [0, buf, 5, 0, 0, 0]
-            ),
-            5
-        );
+                [0, buf, 5, 0, 0, 0],
+            );
+            (!cx.block).then_some(r)
+        };
+        // Issued again if the host's answer wasn't there yet.
+        let r = (0..5000).find_map(|_| {
+            read().or_else(|| {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                None
+            })
+        });
+        assert_eq!(r, Some(5));
         assert_eq!(mem.read_vec(buf, 5).unwrap(), b"piped");
     }
 
