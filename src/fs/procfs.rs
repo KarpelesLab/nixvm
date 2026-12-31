@@ -2134,7 +2134,48 @@ fn einval() -> io::Error {
     io::Error::from_raw_os_error(22) // EINVAL
 }
 
+impl ProcFs {
+    /// Whether `rel` is a task's directory (`<pid>`, `<pid>/task/<tid>`).
+    pub(crate) fn is_task_dir(rel: &str) -> bool {
+        let number = |s: &str| s.parse::<u32>().is_ok();
+        match rel.split_once('/') {
+            None => number(rel),
+            Some((pid, tail)) => number(pid) && tail.strip_prefix("task/").is_some_and(number),
+        }
+    }
+
+    /// `EPERM` for a task's directory, which is immutable.
+    fn may_change(rel: &str) -> io::Result<()> {
+        if Self::is_task_dir(rel) {
+            return Err(io::Error::from_raw_os_error(1));
+        }
+        Ok(())
+    }
+}
+
 impl MountFs for ProcFs {
+    /// Of the system's files only, though it isn't kept (`proc_setattr`).
+    fn set_mode(&mut self, rel: &str, _mode: u32) -> io::Result<()> {
+        if rel.starts_with(|c: char| c.is_ascii_digit()) {
+            return Err(io::Error::from_raw_os_error(1)); // EPERM
+        }
+        Ok(())
+    }
+    fn set_owner(&mut self, rel: &str, _uid: Option<u32>, _gid: Option<u32>) -> io::Result<()> {
+        Self::may_change(rel)
+    }
+    fn set_times(
+        &mut self,
+        rel: &str,
+        _atime: super::SetTime,
+        _mtime: super::SetTime,
+    ) -> io::Result<()> {
+        Self::may_change(rel)
+    }
+    /// A size is nothing to a file made as it's read.
+    fn truncate(&mut self, _rel: &str, _len: u64) -> io::Result<()> {
+        Ok(())
+    }
     fn fs_type(&self) -> &'static str {
         "proc"
     }
@@ -2723,6 +2764,22 @@ mod tests {
         assert_eq!(fs.take_wanted(), Some(fds));
         fs.stat("net/dev");
         assert_eq!(fs.take_wanted(), Some(ProcExtra::Net));
+    }
+
+    #[test]
+    fn task_directories_are_immutable() {
+        let mut fs = ProcFs::new(1);
+        for (rel, is) in [
+            ("1", true),
+            ("1/task/1", true),
+            ("1/fd", false),
+            ("sys", false),
+        ] {
+            assert_eq!(ProcFs::is_task_dir(rel), is, "{rel}");
+            assert_eq!(fs.set_owner(rel, Some(0), None).is_err(), is, "{rel}");
+        }
+        assert!(fs.set_mode("1/status", 0o600).is_err());
+        assert!(fs.set_mode("uptime", 0o600).is_ok());
     }
 
     #[test]

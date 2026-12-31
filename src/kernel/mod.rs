@@ -6435,6 +6435,9 @@ impl Kernel {
             }
         };
         cx.on_demand = false;
+        if ret == err(Errno::EFAULT) && Self::path_too_long(sys, args, mem) {
+            return err(Errno::ENAMETOOLONG);
+        }
         ret
     }
 
@@ -6474,6 +6477,15 @@ impl Kernel {
             &[crate::fs::ProcExtra::Maps]
         } else {
             &[]
+        })
+    }
+
+    /// Whether a path argument of `sys` that couldn't be read is one that is
+    /// there and too long (`getname`: `PATH_MAX`, its NUL included).
+    fn path_too_long(sys: Sysno, args: &[u64; 6], mem: &GuestMemory) -> bool {
+        path::path_args(sys, args).into_iter().flatten().any(|a| {
+            mem.read_vec(args[a.arg], PATH_MAX)
+                .is_ok_and(|b| !b.contains(&0))
         })
     }
 
@@ -15871,9 +15883,17 @@ fn elf_file_ranges(head: &[u8]) -> Option<Vec<(u64, u64)>> {
     Some(ranges)
 }
 
-/// Read a NUL-terminated path string from guest memory.
+/// The longest path a call takes, its NUL included.
+const PATH_MAX: usize = 4096;
+
+/// Read a NUL-terminated path string from guest memory. `None` if it can't be
+/// read, or is too long: what the caller then returns, `EFAULT`, is made
+/// `ENAMETOOLONG` by [`Kernel::dispatch_layers`].
 fn read_path(mem: &GuestMemory, ptr: u64) -> Option<String> {
-    let bytes = mem.read_cstr(ptr, 4096).ok()?;
+    let bytes = mem.read_cstr(ptr, PATH_MAX).ok()?;
+    if bytes.len() == PATH_MAX {
+        return None;
+    }
     Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 

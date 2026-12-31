@@ -70,6 +70,8 @@ pub(crate) fn path_args(sys: Sysno, args: &[u64; 6]) -> [Option<PathArg>; 2] {
         | Sysno::Llistxattr
         | Sysno::Removexattr
         | Sysno::Lremovexattr => [p(0), None],
+        // (Its empty path is `dirfd`, a link opened by `O_PATH`.)
+        Sysno::Readlinkat => [at(1, AT_EMPTY_PATH), None],
         Sysno::Openat
         | Sysno::Openat2
         | Sysno::Faccessat
@@ -155,7 +157,7 @@ mod tests {
         assert_eq!(path_args(Sysno::Openat, &flags(3)), [no(1), None]);
         assert_eq!(path_args(Sysno::Rename, &none), [no(0), no(1)]);
         assert_eq!(path_args(Sysno::Symlinkat, &none), [no(0), no(2)]);
-        assert_eq!(path_args(Sysno::Readlinkat, &none), [None, None]);
+        assert_eq!(path_args(Sysno::Readlinkat, &none), [yes(1), None]);
         assert_eq!(path_args(Sysno::Read, &none), [None, None]);
     }
 

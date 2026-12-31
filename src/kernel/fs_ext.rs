@@ -1726,7 +1726,10 @@ impl Kernel {
         };
         // Nobody writes to an immutable file (`inode_permission`, before
         // the mode bits are looked at).
-        if mode & 2 != 0 && attrs.flags & crate::fs::flags::IMMUTABLE != 0 {
+        if mode & 2 != 0
+            && (attrs.flags & crate::fs::flags::IMMUTABLE != 0
+                || super::perm::is_task_dir(vfs, &abs))
+        {
             return err(Errno::EPERM);
         }
         if mode != 0 && !Self::may_access(vfs, &who, &attrs, &abs, mode as u32) {

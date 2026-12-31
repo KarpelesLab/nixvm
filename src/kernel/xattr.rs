@@ -11,6 +11,7 @@
 //! regular files and directories). apk, GNU/busybox tar `--xattrs`, `cp -a`,
 //! `rsync -X`, pip and Python's `os.*xattr` all lean on exactly these answers.
 
+use super::perm::{MAY_READ, MAY_WRITE, is_task_dir};
 use super::{AT_FDCWD, Fd, Kernel, ServiceCtx, err, io_errno, read_path};
 
 /// The attribute that holds a program's file capabilities.
@@ -178,6 +179,48 @@ impl Kernel {
         })
     }
 
+    /// Whether the caller may read, or `write`, attribute `name` of `node`
+    /// (`fs/xattr.c`'s `xattr_permission`).
+    fn xattr_permission(
+        &self,
+        vfs: &mut MountTable,
+        cx: &ServiceCtx,
+        node: &Node,
+        name: &str,
+        write: bool,
+    ) -> Result<(), i64> {
+        let refused = Err(err(if write { Errno::EPERM } else { Errno::ENODATA }));
+        if let Node::Path(path, _) = node
+            && write
+            && is_task_dir(vfs, path)
+        {
+            return refused;
+        }
+        if name.starts_with("trusted.") && !Self::xattr_admin(cx) {
+            return refused; // invisible without CAP_SYS_ADMIN
+        }
+        if !name.starts_with("user.") {
+            return Ok(());
+        }
+        // user.* exists only on files and directories, and counts as their
+        // contents; a sticky directory's is its owner's to write.
+        let Node::Path(path, NodeKind::File | NodeKind::Dir) = node else {
+            return refused;
+        };
+        let Some(a) = vfs.stat(path) else {
+            return Ok(());
+        };
+        if write
+            && a.kind == NodeKind::Dir
+            && a.mode & 0o1000 != 0
+            && !self.fs_who(cx).owner_or_capable(&a)
+        {
+            return refused;
+        }
+        let mask = if write { MAY_WRITE } else { MAY_READ };
+        self.may_access_file(vfs, cx, path, &a, mask)
+    }
+
     /// Whether the caller may change `path`'s file capabilities: `CAP_SETFCAP`
     /// where it is, over a file whose owner that namespace maps
     /// (`capable_wrt_inode_uidgid`).
@@ -267,15 +310,12 @@ impl Kernel {
             Ok(n) => n,
             Err(e) => return e,
         };
-        let Node::Path(path, kind) = node else {
+        if let Err(e) = self.xattr_permission(vfs, cx, &node, &name, false) {
+            return e;
+        }
+        let Node::Path(path, _) = node else {
             return err(Errno::EOPNOTSUPP);
         };
-        if name.starts_with("trusted.") && !Self::xattr_admin(cx) {
-            return err(Errno::ENODATA); // invisible without CAP_SYS_ADMIN
-        }
-        if name.starts_with("user.") && !matches!(kind, NodeKind::File | NodeKind::Dir) {
-            return err(Errno::ENODATA); // user.* exists only on files/dirs
-        }
         match vfs.getxattr(&path, &name) {
             Ok(v) => copy_out(mem, buf, size.min(XATTR_SIZE_MAX as u64), &v),
             Err(e) => io_errno(&e),
@@ -319,15 +359,12 @@ impl Kernel {
             Ok(n) => n,
             Err(e) => return e,
         };
-        let Node::Path(path, kind) = node else {
+        if let Err(e) = self.xattr_permission(vfs, cx, &node, &name, true) {
+            return e;
+        }
+        let Node::Path(path, _) = node else {
             return err(Errno::EOPNOTSUPP);
         };
-        if name.starts_with("trusted.") && !Self::xattr_admin(cx) {
-            return err(Errno::EPERM);
-        }
-        if name.starts_with("user.") && !matches!(kind, NodeKind::File | NodeKind::Dir) {
-            return err(Errno::EPERM);
-        }
         let bytes = if name == FILE_CAPS {
             match self.file_caps_to_store(vfs, cx, &path, bytes) {
                 Ok(b) => b,
@@ -336,7 +373,12 @@ impl Kernel {
         } else {
             bytes
         };
-        let exists = vfs.getxattr(&path, &name).is_ok();
+        let exists = match vfs.getxattr(&path, &name) {
+            Ok(_) => true,
+            // A filesystem that keeps none.
+            Err(e) if e.raw_os_error() == Some(95) => return io_errno(&e),
+            Err(_) => false,
+        };
         if flags == XATTR_CREATE && exists {
             return err(Errno::EEXIST);
         }
@@ -407,15 +449,12 @@ impl Kernel {
             Ok(n) => n,
             Err(e) => return e,
         };
-        let Node::Path(path, kind) = node else {
+        if let Err(e) = self.xattr_permission(vfs, cx, &node, &name, true) {
+            return e;
+        }
+        let Node::Path(path, _) = node else {
             return err(Errno::EOPNOTSUPP);
         };
-        if name.starts_with("trusted.") && !Self::xattr_admin(cx) {
-            return err(Errno::EPERM);
-        }
-        if name.starts_with("user.") && !matches!(kind, NodeKind::File | NodeKind::Dir) {
-            return err(Errno::EPERM);
-        }
         if name == FILE_CAPS && !self.may_set_file_caps(vfs, cx, &path) {
             return err(Errno::EPERM);
         }
@@ -699,7 +738,8 @@ mod tests {
             ),
             e(Errno::ENOENT)
         );
-        // A pipe has no xattr support: get is EOPNOTSUPP, list is empty.
+        // A pipe has no user.* attributes, being no file: get is ENODATA, list is
+        // empty.
         let fds = BASE + 0x400;
         assert_eq!(
             call(
@@ -722,7 +762,7 @@ mod tests {
                 Sysno::Fgetxattr,
                 [rfd, name, buf, 64, 0, 0]
             ),
-            e(Errno::EOPNOTSUPP)
+            e(Errno::ENODATA)
         );
         assert_eq!(
             call(

@@ -175,6 +175,13 @@ fn dac_applies(vfs: &mut MountTable, abs: &str) -> bool {
     )
 }
 
+/// Whether `abs` is a directory of a procfs that is a task's, which Linux
+/// makes immutable (`proc_pid_instantiate`): nobody writes to it.
+pub(super) fn is_task_dir(vfs: &mut MountTable, abs: &str) -> bool {
+    vfs.proc_path(abs)
+        .is_some_and(crate::fs::ProcFs::is_task_dir)
+}
+
 impl Kernel {
     /// The caller, for a permission check: its filesystem ids, supplementary
     /// groups and effective capabilities.
@@ -284,6 +291,9 @@ impl Kernel {
         node: &Attrs,
         victim: &Attrs,
     ) -> Result<(), i64> {
+        if is_task_dir(vfs, dir) {
+            return Err(err(Errno::EPERM));
+        }
         let who = self.fs_who(cx);
         // In procfs no directory is anyone's to write, though a task's of its
         // descriptors passes as one that is (`proc_fd_permission`).
@@ -299,7 +309,8 @@ impl Kernel {
 
     /// Whether the caller has `mask` permission on the file `a` at `abs`, for
     /// a call that asks it of the very file it acts on (`truncate`, `chdir`,
-    /// `inotify_add_watch`): `EACCES` if not.
+    /// `inotify_add_watch`): `EACCES` if not, `EPERM` to write to one that is
+    /// immutable.
     pub(super) fn may_access_file(
         &self,
         vfs: &mut MountTable,
@@ -308,6 +319,9 @@ impl Kernel {
         a: &Attrs,
         mask: u32,
     ) -> Result<(), i64> {
+        if mask & MAY_WRITE != 0 && is_task_dir(vfs, abs) {
+            return Err(err(Errno::EPERM));
+        }
         let who = self.fs_who(cx);
         if who.exempt() || !dac_applies(vfs, abs) || who.permission(a, mask) {
             Ok(())
