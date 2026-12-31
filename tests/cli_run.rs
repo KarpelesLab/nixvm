@@ -392,6 +392,97 @@ mod flags {
         }
     }
 
+    /// The hidden names of removed files in `dir` that a guest still has
+    /// open.
+    fn hidden(dir: &Path) -> usize {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .filter(|e| {
+                let name = e.as_ref().unwrap().file_name();
+                name.to_str().unwrap().starts_with(".nixvm")
+            })
+            .count()
+    }
+
+    /// However the run ends, a file the guest removed and still has open is
+    /// gone from the host directory it was in: PID 1 exits with another
+    /// process holding it, the run is stopped at its control socket, or its
+    /// time is over, or nixvm is told to end by a signal (which it then dies
+    /// of). `SIGKILL` alone leaves it.
+    #[test]
+    fn no_removed_file_is_left_on_the_host() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::process::ExitStatusExt;
+        let Some(dir) = work("removed") else { return };
+        // (Socket paths are short.)
+        let sock = std::env::temp_dir().join(format!("nixvm-rm-{}", std::process::id()));
+        let sock = sock.to_str().unwrap();
+        // (A shell's `&` starts its commands with SIGINT ignored, `nohup` with
+        // SIGHUP, and nixvm leaves it so.)
+        let ignored = |how: &str| {
+            use oscall::process::unix::signals::{Disposition, disposition};
+            how.parse()
+                .is_ok_and(|sig| disposition(sig).is_ok_and(|d| d == Disposition::Ignored))
+        };
+        let ways = ["exit", "ctl", "timeout", "1", "2", "15", "9"];
+        for (cpus, how) in ["1", "2"].into_iter().flat_map(|c| ways.map(|h| (c, h))) {
+            if ignored(how) {
+                println!("skipping signal {how}, which is ignored here");
+                continue;
+            }
+            let mut args = vec!["run", "--empty-root", "--cpus", cpus];
+            match how {
+                "ctl" => args.extend(["--control", sock]),
+                "timeout" => args.extend(["--timeout", "2s"]),
+                _ => {}
+            }
+            args.extend(["--", "/work/cli_run", "fork", "removed", "/work/f", "sleep"]);
+            let mut vm = Command::new(NIXVM)
+                .current_dir(&dir)
+                .args(&args)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            let lines = BufReader::new(vm.stdout.take().unwrap()).lines();
+            let seen: Vec<_> = lines
+                .map(Result::unwrap)
+                .take_while(|l| l != "sleeping")
+                .collect();
+            assert_eq!(seen, ["removed /work/f: ok"], "{how}, {cpus} CPUs");
+            assert_eq!(hidden(&dir), 1, "{how}, {cpus} CPUs: while it's open");
+            let mut stdin = vm.stdin.take().unwrap();
+            match how {
+                "exit" => stdin.write_all(b"\n").unwrap(),
+                "ctl" => assert!(
+                    nixvm(&dir, &["ctl", "--control", sock, "stop"])
+                        .status
+                        .success()
+                ),
+                "timeout" => {}
+                sig => {
+                    let sig = sig.parse().unwrap();
+                    oscall::process::unix::send_signal(vm.id(), sig).unwrap();
+                }
+            }
+            let status = vm.wait().unwrap();
+            let what = format!("{how}, {cpus} CPUs: {status:?}");
+            match how {
+                "exit" | "ctl" => assert_eq!(status.code(), Some(0), "{what}"),
+                "timeout" => assert_eq!(status.code(), Some(137), "{what}"),
+                sig => assert_eq!(status.signal(), sig.parse().ok(), "{what}"),
+            }
+            assert_eq!(hidden(&dir), usize::from(how == "9"), "{what}");
+            for e in std::fs::read_dir(&dir).unwrap() {
+                let e = e.unwrap();
+                if e.file_name().to_str().unwrap().starts_with(".nixvm") {
+                    std::fs::remove_file(e.path()).unwrap();
+                }
+            }
+        }
+    }
+
     #[test]
     fn a_timeout_ends_the_run() {
         let Some(dir) = work("timeout") else { return };

@@ -2,6 +2,9 @@
 //   cwd                 print the working directory
 //   cat PATH            print the file
 //   write PATH TEXT     make the file, saying how that went
+//   removed PATH        make the file, open it and remove it
+//   fork                go on in a child, the parent (PID 1) waiting for a
+//                       line of stdin, then exiting with the child alive
 //   sleep               sleep until killed
 //   pause               wait for a signal nobody will send
 //   wait                read a line from stdin, then go on
@@ -37,6 +40,17 @@ int main(int argc, char **argv) {
                 printf("write %s: ok\n", path);
             }
             if (fd >= 0) close(fd);
+        } else if (!strcmp(argv[i], "removed") && i + 1 < argc) {
+            const char *path = argv[++i];
+            int fd = open(path, O_RDWR | O_CREAT, 0644);
+            printf("removed %s: %s\n", path, fd >= 0 && write(fd, "x", 1) == 1 && unlink(path) == 0 ? "ok" : strerror(errno));
+        } else if (!strcmp(argv[i], "fork")) {
+            if (fork()) {
+                char c;
+                while (read(0, &c, 1) == 1 && c != '\n') {
+                }
+                return 0;
+            }
         } else if (!strcmp(argv[i], "sleep")) {
             puts("sleeping");
             for (;;) sleep(1000);

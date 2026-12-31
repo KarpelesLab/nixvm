@@ -111,6 +111,8 @@ impl Kernel {
             meta.notify = m.notify;
             meta.rw_hint = m.rw_hint;
         }
+        // (They stay the snapshot's until this machine runs.)
+        self.snap.carry_on();
         let mut vfs = self.vfs.lock().unwrap();
         for (i, path) in f.orphans.iter().enumerate() {
             self.add_orphan(&mut vfs, path, !f.nameless.contains(&(i as u64)));

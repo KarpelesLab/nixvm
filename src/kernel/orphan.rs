@@ -18,7 +18,11 @@
 //!   it a name (moving it, so the descriptor keeps writing the named file).
 //!   A file whose last name went gets no other, as on Linux.
 //!
-//! Orphans are hidden from directory listings and from link counts.
+//! Orphans are hidden from directory listings and from link counts. When the
+//! machine ends, whatever still had them open went with it: they are deleted
+//! ([`Kernel::end_orphans`]), since a filesystem may outlive it (a host
+//! directory, a disk) — unless it carries on elsewhere from a snapshot, which
+//! names them.
 //!
 //! [`FileMap::file`]: crate::vcpu::filemap::FileMap::file
 
@@ -138,6 +142,23 @@ impl Kernel {
             if vfs.unlink_open(&file).is_ok() {
                 self.fsn_removed(gone, Kept::No);
             }
+        }
+    }
+
+    /// The machine is over: delete every orphan, whoever had it open.
+    pub(super) fn end_orphans(&self) {
+        use std::sync::PoisonError;
+        // (Whatever lock a panicking CPU thread may have left poisoned: the
+        // names are to go all the same.)
+        let mut orphans = self.orphans.lock().unwrap_or_else(PoisonError::into_inner);
+        let all = std::mem::take(&mut *orphans);
+        drop(orphans);
+        if all.is_empty() {
+            return;
+        }
+        let mut vfs = self.vfs.lock().unwrap_or_else(PoisonError::into_inner);
+        for o in all {
+            let _ = vfs.unlink_open(&o.file);
         }
     }
 

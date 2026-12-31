@@ -811,6 +811,10 @@ pub(super) struct SnapCtl {
     running: std::sync::atomic::AtomicBool,
     /// The run was ended by a snapshot request.
     stopped: std::sync::atomic::AtomicBool,
+    /// The machine as it is now is a snapshot's, taken of it or restored
+    /// into it, which can carry on without this one: what the snapshot names
+    /// on the host stays when this one goes. Not once it runs again.
+    carried_on: std::sync::atomic::AtomicBool,
     /// Host input arrived since the scheduler last slept
     /// ([`SnapCtl::poke`]).
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -845,9 +849,23 @@ impl SnapCtl {
         }
     }
 
+    /// Whether a snapshot holds the machine as it is now.
+    pub(super) fn carried_on(&self) -> bool {
+        self.carried_on.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn carry_on(&self) {
+        self.carried_on
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
     /// A scheduler starts (`true`) or stops running the machine; when one
     /// stops, waiting requests fail.
     pub(super) fn set_running(&self, on: bool) {
+        if on {
+            self.carried_on
+                .store(false, std::sync::atomic::Ordering::Release);
+        }
         self.running.store(on, std::sync::atomic::Ordering::Release);
         if !on {
             let mut st = self.state.lock().unwrap();
@@ -1732,6 +1750,9 @@ impl Kernel {
             // of its output in the snapshot: it's written there, not here.
             if stop {
                 self.host_out.discard();
+                if req.sink.is_some() {
+                    self.snap.carry_on();
+                }
             }
             if req.at_exit {
                 st.at_exit_result = Some(result);
@@ -1767,7 +1788,9 @@ impl Kernel {
             ));
         }
         let mut w = w;
-        self.snapshot_now(&mut w, opts, None)
+        self.snapshot_now(&mut w, opts, None)?;
+        self.snap.carry_on();
+        Ok(())
     }
 
     /// What the machine holds that snapshots don't cover yet, if anything:
@@ -2784,11 +2807,7 @@ impl Kernel {
             self.schedule_serial()
         };
         self.resources.detach();
-        // Everything the guest wrote reaches the host before the run ends
-        // (unless it was stopped to carry on elsewhere, with it).
-        if !self.stopped_for_snapshot() {
-            self.host_out.drain();
-        }
+        self.run_over(&code);
         super::stats::report(self.arch);
         code
     }

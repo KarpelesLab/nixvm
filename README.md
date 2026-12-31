@@ -185,6 +185,11 @@ first time, says so in one line on stderr, and keeps it in the image cache
 that file and asks nobody. The pull is the host's: the guest still has no
 network unless `NIXVM_NET=host` or `--allow-host` gives it one. What the
 guest writes outside `/work` (and other shares) is gone when it exits.
+A file the guest removed while it was still open there is kept under a hidden
+name (`.nixvm-orphan-N`) in the share until its last user closes it, or the run
+ends: also by `SIGINT`, `SIGTERM` or `SIGHUP` to nixvm, which stops the machine
+first. Only `SIGKILL`, a crash or a power cut leaves that name behind; it can be
+deleted.
 
 | | |
 |---|---|

@@ -3206,6 +3206,16 @@ impl Shared {
     }
 }
 
+impl Drop for Kernel {
+    /// A machine that didn't run to its end leaves no hidden file either
+    /// (see `orphan.rs`), unless a snapshot carries it on.
+    fn drop(&mut self) {
+        if !self.snap.carried_on() {
+            self.end_orphans();
+        }
+    }
+}
+
 impl Kernel {
     #[must_use]
     pub fn new(arch: Arch, mut mounts: MountTable) -> Self {
@@ -3657,13 +3667,22 @@ impl Kernel {
             self.schedule_serial()
         };
         self.resources.detach();
-        // Everything the guest wrote reaches the host before the run ends
-        // (unless it was stopped to carry on elsewhere, with it).
+        self.run_over(&code);
+        stats::report(self.arch);
+        code
+    }
+
+    /// The run ended as `result` says. Everything the guest wrote reaches the
+    /// host first, and no hidden file of it is left on the host, unless it
+    /// was stopped to carry on elsewhere, with them. (One stopped without a
+    /// snapshot may still be asked for one: its files go with the kernel.)
+    fn run_over<T>(&self, result: &Result<T, VcpuError>) {
         if !self.stopped_for_snapshot() {
             self.host_out.drain();
         }
-        stats::report(self.arch);
-        code
+        if !matches!(result, Err(VcpuError::Stopped)) {
+            self.end_orphans();
+        }
     }
 
     /// Install `service`, which the schedulers run between guest slices from
@@ -4147,6 +4166,9 @@ impl Kernel {
         // Everything the guest wrote reaches the host before the run ends.
         if matches!(r, Ok(Pumped::Exited(_)) | Err(_)) {
             self.host_out.drain();
+        }
+        if matches!(r, Ok(Pumped::Exited(_))) {
+            self.end_orphans();
         }
         r
     }

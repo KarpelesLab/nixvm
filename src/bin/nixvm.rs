@@ -47,6 +47,9 @@ mod live;
 mod management;
 #[path = "nixvm/publish.rs"]
 mod publish;
+#[cfg(any(unix, nixvm_linux))]
+#[path = "nixvm/signals.rs"]
+mod signals;
 #[path = "nixvm/vnc_listener.rs"]
 mod vnc_listener;
 #[cfg(any(unix, nixvm_linux))]
@@ -3075,9 +3078,13 @@ fn managed_run(
     if !matches!(control, Control::None) {
         return live::run(what, control, ctl, options, run);
     }
+    #[cfg(any(unix, nixvm_linux))]
+    return signals::ending(ctl, || run_result(what, run()));
     #[cfg(not(any(unix, nixvm_linux)))]
-    let _ = (control, ctl, options.interp);
-    run_result(what, run())
+    {
+        let _ = (control, ctl, options.interp);
+        run_result(what, run())
+    }
 }
 
 fn print_usage() {
