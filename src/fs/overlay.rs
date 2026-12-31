@@ -515,6 +515,16 @@ impl Overlay {
         if self.stat(rel).is_some() {
             return Err(eexist());
         }
+        // (The upper layer lacking the directory is made good below; the
+        // merged view lacking it isn't.)
+        let parent = parent_of(rel);
+        if !parent.is_empty() {
+            match self.stat(parent) {
+                Some(a) if a.kind == NodeKind::Dir => {}
+                Some(_) => return Err(enotdir()),
+                None => return Err(enoent()),
+            }
+        }
         let was_whited = self.clear_whiteout(rel)?;
         self.ensure_dir_in_upper(parent_of(rel));
         self.forget_marks(rel);
@@ -1115,6 +1125,17 @@ mod tests {
         );
         let names: Vec<_> = o.readdir("").unwrap().into_iter().map(|e| e.name).collect();
         assert!(!names.contains(&"f".to_string()));
+    }
+
+    #[test]
+    fn nothing_is_made_in_a_directory_that_is_not_there() {
+        let mut o = overlay();
+        let errno = |r: io::Result<()>| r.unwrap_err().raw_os_error();
+        assert_eq!(errno(o.create("none/a", 0o644)), Some(2)); // ENOENT
+        assert_eq!(errno(o.mkdir("none/a", 0o755)), Some(2));
+        assert_eq!(errno(o.symlink("t", "none/a")), Some(2));
+        assert_eq!(errno(o.create("f/a", 0o644)), Some(20)); // ENOTDIR
+        assert!(o.stat("none").is_none());
     }
 
     #[test]
