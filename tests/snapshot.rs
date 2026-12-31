@@ -521,6 +521,15 @@ fn clock_baseline(elf: &[u8], name: &str, ncpus: usize) -> Option<(i32, String)>
     Some((code, full.split_once("ready\n").unwrap().1.to_string()))
 }
 
+/// What is left for a restored `snap_clock` to print of `tail` ([`clock_baseline`])
+/// when the snapshot was taken with `before` printed: on a loaded host the
+/// machine may stop a while after `ready`.
+fn clock_rest<'a>(before: &str, tail: &'a str) -> &'a str {
+    let (_, done) = before.split_once("ready\n").unwrap();
+    tail.strip_prefix(done)
+        .unwrap_or_else(|| panic!("before the snapshot:\n{before}"))
+}
+
 /// The guest's monotonic clock carries on from the snapshot's reading when
 /// it's restored after the host waited a while: absolute `CLOCK_MONOTONIC`
 /// deadlines and interval timers are met on time by the guest's clock, the
@@ -538,7 +547,7 @@ fn clocks_carry_on_across_a_snapshot() {
         };
         let Some(b) = backend(from) else { continue };
         let (snap, before) = snapshot_at_ready(&elf, b, ncpus);
-        assert!(before.ends_with("ready\n"), "{before}");
+        let rest = clock_rest(&before, &tail);
         // Stopped for longer than the guest's own deadlines are away: they
         // must still be met by its clock, not the host's.
         std::thread::sleep(Duration::from_secs(3));
@@ -549,7 +558,7 @@ fn clocks_carry_on_across_a_snapshot() {
             let (rcode, rout) = restore_and_run_with(&snap, opts);
             assert_eq!(
                 (rcode, rout.as_str()),
-                (code, tail.as_str()),
+                (code, rest),
                 "snap_clock: {from} x{ncpus} -> {to}"
             );
             eprintln!("snap_clock: {from} x{ncpus} -> {to}: ok{forced}");
@@ -576,7 +585,8 @@ fn a_snapshot_from_a_host_up_for_longer_restores() {
         m.kernel.advance_monotonic_for_test(ahead);
         m.mem
             .shift_vdso_monotonic(i64::try_from(ahead.as_nanos()).unwrap());
-        let (snap, _) = snapshot_boot_at_ready(m);
+        let (snap, before) = snapshot_boot_at_ready(m);
+        let rest = clock_rest(&before, &tail);
         let info = nixvm::snapshot::info(&snap[..]).unwrap();
         let host = nixvm::clock::now_monotonic().as_nanos() as u64;
         assert!(
@@ -591,7 +601,7 @@ fn a_snapshot_from_a_host_up_for_longer_restores() {
             let (rcode, rout) = restore_and_run_with(&snap, opts);
             assert_eq!(
                 (rcode, rout.as_str()),
-                (code, tail.as_str()),
+                (code, rest),
                 "snap_clock ahead: {from} -> {to}"
             );
             eprintln!("snap_clock ahead: {from} -> {to}: ok");
@@ -2054,7 +2064,8 @@ fn clocks_carry_on_in_another_process() {
         return;
     };
     let Some(b) = backend(from) else { return };
-    let (snap, _) = snapshot_at_ready(&elf, b, 1);
+    let (snap, before) = snapshot_at_ready(&elf, b, 1);
+    let rest = clock_rest(&before, &tail);
     let file = Path::new(env!("CARGO_TARGET_TMPDIR")).join("snap_clock.nxs");
     std::fs::write(&file, &snap).unwrap();
     std::thread::sleep(Duration::from_secs(3));
@@ -2070,7 +2081,7 @@ fn clocks_carry_on_in_another_process() {
                 out.status.code(),
                 String::from_utf8_lossy(&out.stdout).as_ref()
             ),
-            (Some(code), tail.as_str()),
+            (Some(code), rest),
             "{args:?}: {}",
             String::from_utf8_lossy(&out.stderr)
         );
