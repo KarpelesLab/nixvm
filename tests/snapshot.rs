@@ -890,7 +890,8 @@ fn memory_restores_in_process_and_across_backends() {
 }
 
 /// Locks held with a waiter, an OFD lock, fcntl attributes, an unlinked
-/// open file and a mapping of a file renamed since: each kept by a snapshot, serial and SMP.
+/// open file, a mapping of a file renamed since, and working directories
+/// renamed, removed and mounted over: each kept by a snapshot, serial and SMP.
 #[test]
 fn files_restore_in_process_and_across_backends() {
     expect_lines(
@@ -900,6 +901,9 @@ fn files_restore_in_process_and_across_backends() {
             "posix lock write by parent 1; ofd lock read pid -1; flock -1/",
             "bound: posix lock write; flock -1",
             "unlinked: unlinked data, name gone",
+            "/tmp/moved: /tmp/up/to, there, its file, /tmp/up",
+            "/tmp/removed: No such file or directory, no links, empty, /tmp",
+            "/tmp/over: /tmp/over, there, its file, /tmp",
             "mapped: stored, links 1",
             "waiter: setlkw 0 flock 0",
             "waiter exited 4",

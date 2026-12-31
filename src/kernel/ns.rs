@@ -817,8 +817,8 @@ impl Kernel {
     /// A task entering a mount namespace starts at its root, as paths from where
     /// it was don't mean anything there.
     fn reset_to_new_root(cx: &mut ServiceCtx) {
-        "/".clone_into(&mut cx.cur.root);
-        "/".clone_into(&mut cx.cur.cwd);
+        cx.cur.root = super::OpenPath::root();
+        cx.cur.cwd = super::OpenPath::root();
     }
 
     /// Join one namespace. Joining a PID or time namespace affects only the

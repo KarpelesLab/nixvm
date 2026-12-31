@@ -38,7 +38,7 @@ impl Kernel {
             .map_err(|_| enoexec)?;
         let dyld = match &exe.dylinker {
             Some(name) => {
-                let path = Self::under_root(&cx.cur.root, name);
+                let path = Self::under_root(&cx.cur.root.get(), name);
                 Some(
                     self.read_file(vfs, &path)
                         .ok_or(-i64::from(Errno::ENOENT.0))?,

@@ -87,7 +87,7 @@ impl Kernel {
     pub(super) fn darwin_versions(&self, cx: &ServiceCtx) -> &Versions {
         self.darwin_version.get_or_init(|| {
             let path = Self::under_root(
-                &cx.cur.root,
+                &cx.cur.root.get(),
                 "/System/Library/CoreServices/SystemVersion.plist",
             );
             let mut vfs = self.vfs_for(cx);

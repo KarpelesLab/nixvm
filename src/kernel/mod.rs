@@ -24,7 +24,7 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError, mpsc};
 use crate::abi::Arch;
 use crate::abi::arch::{self, Sysno};
 use crate::abi::errno::Errno;
-use crate::fs::{Attrs, MountTable, NodeKind};
+use crate::fs::{Attrs, MountTable, NodeKind, OpenPath};
 use crate::loader::{ProcessSpec, interp_path, load_dynamic_for_cpu, load_static_for_cpu};
 use crate::vcpu::mem::{PAGE_SIZE, Prot};
 use crate::vcpu::{Exit, GuestMemory, Vcpu, VcpuError};
@@ -411,8 +411,9 @@ struct ProcInfo {
     /// Current working directory. Shared across a `CLONE_FS` group via
     /// [`Shared::cwd_tables`] (indexed by [`ProcInfo::fs`]): checked out into this
     /// field while the task runs, checked back in between slices so siblings see a
-    /// `chdir`. A plain `fork` gets a private copy.
-    cwd: String,
+    /// `chdir`. A plain `fork` gets a private copy. Held as an open directory
+    /// is, so a rename of it (or above it) takes it along.
+    cwd: OpenPath,
     /// The file-creation mask (`umask`): the other half of the filesystem
     /// context, shared and checked out with [`Self::cwd`].
     umask: u32,
@@ -516,8 +517,9 @@ struct ProcInfo {
     life: GroupLife,
     /// The namespaces this task is in.
     ns: ns::NsProxy,
-    /// This task's root directory (`chroot`), in its mount namespace's terms.
-    root: String,
+    /// This task's root directory (`chroot`), in its mount namespace's terms:
+    /// held as [`Self::cwd`] is.
+    root: OpenPath,
     /// Alternate signal stack (`sigaltstack`): `(base, size, flags)`. A handler
     /// registered `SA_ONSTACK` runs here instead of the interrupted stack —
     /// which is exactly how a runtime catches its own stack-overflow fault.
@@ -807,17 +809,17 @@ pub(super) fn memfd_display(path: &str) -> Option<String> {
 /// the `umask`, which `CLONE_FS` shares.
 #[derive(Clone, Debug)]
 struct FsCtx {
-    cwd: String,
+    cwd: OpenPath,
     umask: u32,
     /// The root directory (`chroot`), which a `CLONE_FS` group shares too.
-    root: String,
+    root: OpenPath,
 }
 
 impl Default for ProcInfo {
     fn default() -> Self {
         Self {
             fds: FdTable::with_standard_streams(),
-            cwd: "/".to_string(),
+            cwd: OpenPath::root(),
             umask: 0o022,
             mmap_cursor: 0,
             mmap_floor: 0,
@@ -847,7 +849,7 @@ impl Default for ProcInfo {
             rlimits: RLimits::default(),
             life: GroupLife::default(),
             ns: ns::NsProxy::default(),
-            root: "/".to_string(),
+            root: OpenPath::root(),
             altstack: (0, 0, SS_DISABLE),
             blocked: 0,
             pending: 0,
@@ -3537,7 +3539,8 @@ impl Kernel {
 
     /// Set the first process's current working directory.
     pub fn set_cwd(&mut self, dir: impl Into<String>) {
-        self.seed.cwd = path::normalize(&dir.into());
+        let dir = path::normalize(&dir.into());
+        self.seed.cwd = self.vfs.get_mut().unwrap().open_dir(&dir);
     }
 
     /// Start the first process as `uid`/`gid` (every one of its real,
@@ -7862,7 +7865,7 @@ impl Kernel {
         {
             return err(Errno::EPERM);
         }
-        if flags & ns::CLONE_NEWUSER != 0 && cx.cur.root != "/" {
+        if flags & ns::CLONE_NEWUSER != 0 && &*cx.cur.root.get() != "/" {
             return err(Errno::EPERM);
         }
         let child_ns = match sh.namespaces_for_clone(cx, flags & !ns::CLONE_NEWTIME) {
@@ -8208,11 +8211,18 @@ impl Kernel {
         if share_fs {
             info.fs = cx.cur.fs;
         } else {
-            let cwd = FsCtx {
+            let mut cwd = FsCtx {
                 cwd: cx.cur.cwd.clone(),
                 umask: cx.cur.umask,
                 root: cx.cur.root.clone(),
             };
+            if info.ns.mnt != cx.cur.ns.mnt {
+                // Found in its own mounts from now on.
+                let mut vfs = self.vfs.lock().unwrap();
+                for dir in [&mut cwd.cwd, &mut cwd.root] {
+                    *dir = vfs.open_in(dir, info.ns.mnt);
+                }
+            }
             info.fs = if let Some(slot) = sh.free_cwd_slots.pop() {
                 sh.cwd_tables[slot] = Some(cwd);
                 slot
@@ -8672,7 +8682,7 @@ impl Kernel {
             Some(interp) => {
                 // The dynamic linker is named by the program, so it's found from
                 // the task's root like any other path the program names.
-                let interp = Self::under_root(&cx.cur.root, &interp);
+                let interp = Self::under_root(&cx.cur.root.get(), &interp);
                 // Opened for execution like the program (`open_exec`).
                 if let Some(p) = vfs.follow(&interp)
                     && let Some(a) = vfs.stat(&p)
@@ -12815,7 +12825,18 @@ impl Kernel {
         }
         match self.open_lookup(vfs, cx, dirfd, rel, how) {
             Ok(at) => self.open_found(vfs, cx, at, how),
-            Err(e) => e,
+            Err(e) => match Self::removed_dir(cx, dirfd, rel) {
+                Some(path) if how.flags & (namei::O_ACCMODE | 0o100) == 0 => {
+                    let fd = cx.cur.fds.alloc(Fd::Dir {
+                        path,
+                        pos: 0,
+                        open: Some(Arc::new(())),
+                    });
+                    cx.cur.fds.set_cloexec(fd, how.flags & 0o2000000 != 0);
+                    i64::from(fd)
+                }
+                _ => e,
+            },
         }
     }
 
@@ -13696,8 +13717,9 @@ impl Kernel {
                 return Err(err(Errno::ENOENT));
             }
             if dirfd == AT_FDCWD {
-                let a = vfs.stat(&cx.cur.cwd).ok_or_else(|| err(Errno::ENOENT))?;
-                return Ok((a, Some(cx.cur.cwd.clone())));
+                let cwd = &cx.cur.cwd;
+                let a = vfs.stat(&cwd.get()).or_else(|| cwd.removed());
+                return Ok((a.ok_or_else(|| err(Errno::ENOENT))?, Some(cwd.to_string())));
             }
             let path = match cx.cur.fds.get(dirfd as i32) {
                 Some(Fd::File { path, .. } | Fd::Dir { path, .. }) => Some(path.to_string()),
@@ -13712,8 +13734,11 @@ impl Kernel {
         let abs = self.lookup_at(vfs, cx, dirfd, &rel, flags & AT_SYMLINK_NOFOLLOW == 0)?;
         match vfs.stat(&abs) {
             Some(a) => Ok((self.seen_links(a), Some(abs))),
-            None if self.has_nondir_component(vfs, &abs) => Err(err(Errno::ENOTDIR)),
-            None => Err(err(Errno::ENOENT)),
+            None => match Self::removed_dir(cx, dirfd, &rel).and_then(|d| d.removed()) {
+                Some(a) => Ok((a, Some(abs))),
+                None if self.has_nondir_component(vfs, &abs) => Err(err(Errno::ENOTDIR)),
+                None => Err(err(Errno::ENOENT)),
+            },
         }
     }
 
@@ -13808,12 +13833,10 @@ impl Kernel {
     /// `getcwd(buf, size)`.
     #[allow(clippy::unused_self)]
     fn sys_getcwd(&self, cx: &mut ServiceCtx, buf: u64, size: u64, mem: &mut GuestMemory) -> i64 {
-        // A cwd outside the root is reported as Linux does, so it's plainly not a
-        // usable path.
-        let cwd = match Self::strip_root(&cx.cur.root, &cx.cur.cwd) {
-            Some(inside) => inside,
-            None => format!("(unreachable){}", cx.cur.cwd),
-        };
+        if cx.cur.cwd.removed().is_some() {
+            return err(Errno::ENOENT);
+        }
+        let cwd = Self::cwd_shown(cx, &cx.cur.cwd);
         let mut bytes = cwd.into_bytes();
         bytes.push(0);
         if bytes.len() as u64 > size {
@@ -13846,10 +13869,12 @@ impl Kernel {
         };
         match vfs.stat(&abs) {
             Some(a) if a.kind == NodeKind::Dir => {
-                cx.cur.cwd = abs;
+                cx.cur.cwd = vfs.open_dir(&abs);
                 0
             }
             Some(_) => err(Errno::ENOTDIR),
+            // (Where it already is.)
+            None if Self::removed_dir(cx, AT_FDCWD, &rel).is_some() => 0,
             None => err(Errno::ENOENT),
         }
     }
@@ -13863,13 +13888,50 @@ impl Kernel {
             Some(_) => return err(Errno::ENOTDIR),
             None => return err(Errno::EBADF),
         };
+        if path.removed().is_some() {
+            cx.cur.cwd = path;
+            return 0;
+        }
         match vfs.stat(&path.get()) {
             Some(a) if a.kind == NodeKind::Dir => {
-                cx.cur.cwd = path.to_string();
+                cx.cur.cwd = vfs.open_dir(&path.get());
                 0
             }
             _ => err(Errno::ENOTDIR),
         }
+    }
+
+    /// `cwd`, a task's working directory, as this task is told it. One outside
+    /// the root is reported as Linux does, so it's plainly not a usable path.
+    pub(super) fn cwd_shown(cx: &ServiceCtx, cwd: &OpenPath) -> String {
+        if let Some(inside) = Self::strip_root(&cx.cur.root.get(), &cwd.get())
+            && !inside.starts_with("/\0")
+        {
+            return inside;
+        }
+        let shown = cwd.shown();
+        if shown.starts_with("(unreachable)") {
+            return shown;
+        }
+        Self::strip_root(&cx.cur.root.shown(), &shown)
+            .unwrap_or_else(|| format!("(unreachable){shown}"))
+    }
+
+    /// The directory `rel` names from `dirfd` if it is that itself (`.`) and
+    /// has been removed: no path leads there any more, but it is what `stat`
+    /// and `open` find.
+    fn removed_dir(cx: &ServiceCtx, dirfd: i64, rel: &str) -> Option<OpenPath> {
+        if rel.starts_with('/') || !rel.split('/').all(|c| matches!(c, "" | ".")) {
+            return None;
+        }
+        let dir = if dirfd == AT_FDCWD {
+            &cx.cur.cwd
+        } else if let Some(Fd::Dir { path, .. }) = cx.cur.fds.get(dirfd as i32) {
+            path
+        } else {
+            return None;
+        };
+        dir.removed().is_some().then(|| dir.clone())
     }
 
     /// Resolve a possibly-relative guest path to an absolute, normalized path.
@@ -13880,18 +13942,18 @@ impl Kernel {
         let base = if p.starts_with('/') {
             String::new()
         } else if dirfd == AT_FDCWD {
-            cx.cur.cwd.clone()
+            cx.cur.cwd.to_string()
         } else {
             match cx.cur.fds.get(dirfd as i32) {
                 Some(Fd::Dir { path, .. } | Fd::File { path, .. }) => path.to_string(),
-                _ => cx.cur.cwd.clone(),
+                _ => cx.cur.cwd.to_string(),
             }
         };
         if p.split('/').any(|c| c == "..") {
             return vfs.resolve_dotdot(&base, p);
         }
         if p.starts_with('/') {
-            Self::under_root(&cx.cur.root, &path::normalize(p))
+            Self::under_root(&cx.cur.root.get(), &path::normalize(p))
         } else {
             path::normalize(&format!("{base}/{p}"))
         }
@@ -13914,7 +13976,7 @@ impl Kernel {
     /// with no path (a pipe, a socket).
     fn empty_path_target(cx: &ServiceCtx, dirfd: i64) -> Result<String, i64> {
         if dirfd as i32 == AT_FDCWD as i32 {
-            return Ok(cx.cur.cwd.clone());
+            return Ok(cx.cur.cwd.to_string());
         }
         match cx.cur.fds.get(dirfd as i32) {
             Some(Fd::File { path, .. } | Fd::Dir { path, .. }) => Ok(path.to_string()),
@@ -13946,7 +14008,7 @@ impl Kernel {
 
     /// `path` as the current task should see it.
     pub(super) fn as_seen_from_root(cx: &ServiceCtx, path: &str) -> String {
-        Self::strip_root(&cx.cur.root, path).unwrap_or_else(|| path.to_string())
+        Self::strip_root(&cx.cur.root.get(), path).unwrap_or_else(|| path.to_string())
     }
 
     /// For a socket call naming an `AF_UNIX` path: which file that path is, in this
@@ -14068,7 +14130,7 @@ impl Kernel {
     /// The mount table, answering for this task's namespace and root.
     fn vfs_for(&self, cx: &ServiceCtx) -> std::sync::MutexGuard<'_, MountTable> {
         let mut vfs = self.vfs.lock().unwrap();
-        vfs.enter(cx.cur.ns.mnt, &cx.cur.root);
+        vfs.enter(cx.cur.ns.mnt, &cx.cur.root.get());
         vfs.proc_view.clone_from(&cx.proc_view);
         vfs
     }
@@ -14183,7 +14245,13 @@ impl Kernel {
                 Ok(abs)
             };
         }
-        let at = self.open_lookup(vfs, cx, dirfd, rel, &OpenHow::of_lookup(follow))?;
+        let at = match self.open_lookup(vfs, cx, dirfd, rel, &OpenHow::of_lookup(follow)) {
+            Ok(at) => at,
+            Err(e) => {
+                let gone = Self::removed_dir(cx, dirfd, rel);
+                return gone.map(|d| d.to_string()).ok_or(e);
+            }
+        };
         let is_dir = |a: &crate::fs::Attrs| a.kind == NodeKind::Dir;
         if at.directory && (at.fd.is_some() || at.node.as_ref().is_some_and(|a| !is_dir(a))) {
             return Err(err(Errno::ENOTDIR));
@@ -18948,9 +19016,9 @@ mod tests {
         let (k, mut mem, mut v, mut cx) = setup();
         // Seed the caller's cwd slot (index 0) so a fork's fresh slot is distinct.
         k.shared.lock().unwrap().cwd_tables.push(Some(FsCtx {
-            cwd: "/".to_string(),
+            cwd: OpenPath::root(),
             umask: 0o022,
-            root: "/".to_string(),
+            root: OpenPath::root(),
         }));
         cx.cur.fs = 0;
         const CLONE_FS: u64 = 0x0000_0200;

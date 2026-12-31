@@ -157,7 +157,7 @@ impl Kernel {
                         return Err(err(Errno::ENOENT));
                     }
                     if dirfd == AT_FDCWD {
-                        Node::Path(cx.cur.cwd.clone(), NodeKind::Dir)
+                        Node::Path(cx.cur.cwd.to_string(), NodeKind::Dir)
                     } else {
                         from_fd(dirfd as i32)?
                     }

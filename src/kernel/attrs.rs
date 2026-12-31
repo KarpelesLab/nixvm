@@ -1396,7 +1396,7 @@ impl Kernel {
             return err(Errno::EPERM);
         }
         // A chroot jail isn't a way to confuse a privileged program in a new one.
-        if flags & CLONE_NEWUSER != 0 && cx.cur.root != "/" {
+        if flags & CLONE_NEWUSER != 0 && &*cx.cur.root.get() != "/" {
             return err(Errno::EPERM);
         }
         // A new PID or user namespace is for a single-threaded process only.
@@ -1485,6 +1485,12 @@ impl Kernel {
             });
             cx.cur.fs = sh.cwd_tables.len();
             sh.cwd_tables.push(None);
+        }
+        if mnt != old_mnt {
+            // Its directories are found in its own mounts from now on.
+            let mut vfs = self.vfs.lock().unwrap();
+            cx.cur.cwd = vfs.open_in(&cx.cur.cwd, mnt);
+            cx.cur.root = vfs.open_in(&cx.cur.root, mnt);
         }
         0
     }

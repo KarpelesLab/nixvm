@@ -155,11 +155,11 @@ pub(super) fn fds_of<'a>(
 /// Task `info`'s working and root directories (see [`fds_of`]).
 pub(super) fn dirs_of(sh: &Shared, cx: &ServiceCtx, info: &ProcInfo) -> (String, String) {
     if info.fs == cx.cur.fs {
-        return (cx.cur.cwd.clone(), cx.cur.root.clone());
+        return (cx.cur.cwd.to_string(), cx.cur.root.to_string());
     }
     match sh.cwd_tables.get(info.fs).and_then(Option::as_ref) {
-        Some(fs) => (fs.cwd.clone(), fs.root.clone()),
-        None => (info.cwd.clone(), info.root.clone()),
+        Some(fs) => (fs.cwd.to_string(), fs.root.to_string()),
+        None => (info.cwd.to_string(), info.root.to_string()),
     }
 }
 

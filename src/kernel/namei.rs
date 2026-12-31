@@ -242,7 +242,7 @@ impl Kernel {
             }
             vfs.join_root("/")
         } else if dirfd == AT_FDCWD {
-            cx.cur.cwd.clone()
+            cx.cur.cwd.to_string()
         } else {
             match cx.cur.fds.get(dirfd as i32) {
                 Some(Fd::Dir { path, .. }) => path.to_string(),

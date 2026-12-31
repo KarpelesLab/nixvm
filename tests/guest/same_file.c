@@ -10,6 +10,9 @@
  *   read the file finds at once, and what is written is what the mapping shows.
  * - locks: flock, POSIX and OFD locks are of the inode (fs/locks.c): they meet
  *   through hard links and bind mounts, and across an overlay's copy-up.
+ * - places: a working directory and a root are directories, not names: they
+ *   go along with a rename, and one that was removed has no name (getcwd:
+ *   ENOENT) and takes nothing new (d_path.c, fs/namei.c).
  *
  * Runs in each directory named on the command line, or in /tmp and /mnt (in
  * the VM a tmpfs, and the overlay over the root). `--lower FILE` names a file
@@ -343,6 +346,192 @@ static void lower(const char *name) {
     }
 }
 
+/* ---- places ---- */
+
+/* getcwd is this directory of the test's, `top`/`rel`. */
+static char top[PATH_MAX];
+static int in(const char *rel) {
+    char now[PATH_MAX], want[2 * PATH_MAX], link[PATH_MAX];
+    snprintf(want, sizeof want, "%s%s%s", top, *rel ? "/" : "", rel);
+    if (!getcwd(now, sizeof now)) { printf("getcwd: errno %d\n", errno); return 0; }
+    ssize_t n = readlink("/proc/self/cwd", link, sizeof link - 1);
+    link[n < 0 ? 0 : n] = 0;
+    if (strcmp(now, want) || strcmp(link, want)) { printf("in %s, %s, not %s\n", now, link, want); return 0; }
+    return 1;
+}
+
+static int abs_rename(const char *a, const char *b) {
+    char x[2 * PATH_MAX], y[2 * PATH_MAX];
+    snprintf(x, sizeof x, "%s/%s", top, a);
+    snprintf(y, sizeof y, "%s/%s", top, b);
+    return rename(x, y);
+}
+
+static int abs_call(int (*f)(const char *), const char *a) {
+    char x[2 * PATH_MAX];
+    snprintf(x, sizeof x, "%s/%s", top, a);
+    return f(x);
+}
+
+static int touch(const char *p) {
+    int fd = open(p, O_CREAT | O_EXCL | O_RDWR, 0600);
+    if (fd >= 0) close(fd);
+    return fd < 0 ? -1 : 0;
+}
+
+/* The directory it is in has gone: `ino` it is still. */
+static void nowhere(ino_t ino, const char *how) {
+    char now[PATH_MAX], link[PATH_MAX];
+    struct stat st;
+    CHECK(getcwd(now, sizeof now) == NULL && errno == ENOENT, "%s: getcwd", how);
+    CHECK(syscall(SYS_getcwd, now, sizeof now) == -1 && errno == ENOENT, "%s: getcwd", how);
+    ssize_t n = readlink("/proc/self/cwd", link, sizeof link - 1);
+    link[n < 0 ? 0 : n] = 0;
+    CHECK(n > 10 && !strcmp(link + n - 10, " (deleted)"), "%s: /proc/self/cwd: %s", how, link);
+    CHECK(stat(".", &st) == 0 && st.st_ino == ino && S_ISDIR(st.st_mode) && st.st_nlink == 0, "%s: stat .: %d links", how, (int)st.st_nlink);
+    CHECK(fstatat(AT_FDCWD, "", &st, AT_EMPTY_PATH) == 0 && st.st_ino == ino, "%s: fstatat", how);
+    CHECK(touch("x") == -1 && errno == ENOENT, "%s: make a file", how);
+    CHECK(mkdir("x", 0700) == -1 && errno == ENOENT, "%s: make a directory", how);
+    CHECK(open("x", O_RDONLY) == -1 && errno == ENOENT, "%s: open", how);
+    int fd = open(".", O_RDONLY | O_DIRECTORY);
+    CHECK(fd >= 0 && fstat(fd, &st) == 0 && st.st_ino == ino, "%s: open .", how);
+    close(fd);
+}
+
+static void *other_thread(void *arg) {
+    (void)arg;
+    return (void *)(long)(chdir("q") == 0);
+}
+
+static void place_moves(void) {
+    struct stat st;
+    /* Renamed: itself, a directory above it, through a symlink. */
+    CHECK(mkdir("p", 0755) == 0 && mkdir("p/q", 0755) == 0 && chdir("p/q") == 0 && in("p/q"), "chdir");
+    CHECK(abs_rename("p/q", "p/r") == 0 && in("p/r"), "renamed");
+    CHECK(rename("../r", "../q") == 0 && in("p/q"), "renamed from inside");
+    CHECK(abs_rename("p", "o") == 0 && in("o/q"), "the directory above renamed");
+    CHECK(touch("x") == 0 && access("../q/x", F_OK) == 0 && unlink("x") == 0, "a file made in it");
+    /* Another directory of the old name isn't it. */
+    CHECK(abs_call(touch, "o/y") == 0, "touch");
+    char x[2 * PATH_MAX];
+    snprintf(x, sizeof x, "%s/p", top);
+    CHECK(mkdir(x, 0755) == 0, "mkdir");
+    CHECK(access("../y", F_OK) == 0 && in("o/q"), "another of the old name");
+    CHECK(rmdir(x) == 0 && abs_call(unlink, "o/y") == 0, "rmdir");
+    snprintf(x, sizeof x, "%s/l", top);
+    CHECK(symlink("o", x) == 0 && chdir(x) == 0 && in("o"), "through a symlink");
+    CHECK(abs_rename("o", "p") == 0 && in("p") && abs_call(unlink, "l") == 0, "through a symlink, renamed");
+    /* fork copies it, threads share it. */
+    fflush(stdout);
+    int s[2], t[2];
+    char c;
+    CHECK(pipe(s) == 0 && pipe(t) == 0, "pipe");
+    pid_t pid = fork();
+    if (pid == 0) {
+        fails = 0;
+        CHECK(chdir("q") == 0 && write(s[1], "x", 1) == 1 && read(t[0], &c, 1) == 1 && in("n/q"), "a child's renamed");
+        _exit(fails != 0);
+    }
+    CHECK(read(s[0], &c, 1) == 1 && in("p") && abs_rename("p", "n") == 0 && in("n") && write(t[1], "x", 1) == 1, "the parent's");
+    CHECK(child(pid) && in("n"), "a child's");
+    pthread_t th;
+    void *r;
+    CHECK(pthread_create(&th, NULL, other_thread, NULL) == 0 && pthread_join(th, &r) == 0 && r && in("n/q"), "a thread's");
+    /* fchdir, to a directory renamed since it was opened. */
+    int fd = open("..", O_RDONLY | O_DIRECTORY);
+    CHECK(abs_rename("n", "p") == 0 && chdir("/") == 0 && fchdir(fd) == 0 && in("p"), "fchdir after a rename");
+    CHECK(abs_rename("p", "n") == 0 && in("n"), "fchdir before a rename");
+    close(fd);
+    /* Exchanged. */
+    snprintf(x, sizeof x, "%s/n", top);
+    char y[2 * PATH_MAX];
+    snprintf(y, sizeof y, "%s/e", top);
+    CHECK(mkdir(y, 0755) == 0, "mkdir");
+    if (syscall(SYS_renameat2, AT_FDCWD, x, AT_FDCWD, y, 2) == 0) {
+        CHECK(in("e") && access("q", F_OK) == 0, "exchanged");
+        CHECK(syscall(SYS_renameat2, AT_FDCWD, x, AT_FDCWD, y, 2) == 0 && in("n"), "exchanged back");
+    }
+    CHECK(rmdir(y) == 0, "rmdir");
+    /* Removed, by itself, and another of the name made. */
+    CHECK(chdir("q") == 0 && stat(".", &st) == 0, "chdir");
+    CHECK(rmdir("../q") == 0, "rmdir");
+    nowhere(st.st_ino, "removed");
+    CHECK(abs_rename("n", "p") == 0, "rename");
+    nowhere(st.st_ino, "removed, its parent renamed");
+    snprintf(x, sizeof x, "%s/p/q", top);
+    CHECK(mkdir(x, 0755) == 0, "mkdir");
+    nowhere(st.st_ino, "removed, another made");
+    fflush(stdout);
+    pid = fork();
+    if (pid == 0) {
+        fails = 0;
+        nowhere(st.st_ino, "removed, in a child");
+        _exit(fails != 0);
+    }
+    CHECK(child(pid), "removed, in a child");
+    CHECK(chdir("..") == 0 && in("p"), "out of a removed directory");
+    /* Replaced by a rename onto it. */
+    snprintf(y, sizeof y, "%s/r", top);
+    CHECK(chdir("q") == 0 && stat(".", &st) == 0 && mkdir(y, 0755) == 0 && rename(y, x) == 0, "a rename onto it");
+    nowhere(st.st_ino, "replaced");
+    CHECK(chdir(top) == 0 && rmdir("p/q") == 0 && rmdir("p") == 0, "clean");
+}
+
+/* A root directory (chroot) goes along too, as does what is mounted. */
+static void place_roots(void) {
+    char now[PATH_MAX], c;
+    if (unshare(CLONE_NEWNS) || mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL)) return;
+    CHECK(mkdir("p", 0755) == 0 && mkdir("p/jail", 0755) == 0 && mkdir("p/jail/sub", 0755) == 0, "mkdir");
+    int s[2], t[2];
+    CHECK(pipe(s) == 0 && pipe(t) == 0, "pipe");
+    fflush(stdout);
+    pid_t pid = fork();
+    if (pid == 0) {
+        fails = 0;
+        CHECK(chroot("p/jail") == 0 && chdir("/sub") == 0, "chroot");
+        CHECK(write(s[1], "x", 1) == 1 && read(t[0], &c, 1) == 1, "pipe");
+        CHECK(getcwd(now, sizeof now) && !strcmp(now, "/sub"), "getcwd in a renamed root");
+        CHECK(touch("/made") == 0 && access("../made", F_OK) == 0 && access("/sub", F_OK) == 0, "a file made in a renamed root");
+        CHECK(access("/old", F_OK) == -1 && errno == ENOENT, "another directory of the root's old name");
+        CHECK(chdir("/../..") == 0 && getcwd(now, sizeof now) && !strcmp(now, "/"), "out of a renamed root");
+        _exit(fails != 0);
+    }
+    CHECK(read(s[0], &c, 1) == 1, "pipe");
+    CHECK(rename("p/jail", "p/cell") == 0 && rename("p", "o") == 0, "rename");
+    CHECK(mkdir("p", 0755) == 0 && mkdir("p/jail", 0755) == 0 && touch("p/jail/old") == 0, "another");
+    CHECK(write(t[1], "x", 1) == 1 && child(pid), "a root renamed");
+    CHECK(unlink("o/cell/made") == 0 && rmdir("o/cell/sub") == 0 && rmdir("o/cell") == 0 && rmdir("o") == 0, "clean");
+    CHECK(unlink("p/jail/old") == 0 && rmdir("p/jail") == 0, "clean");
+    /* In a mount whose directory is renamed; and one that is taken off. */
+    mkdir("m", 0755);
+    CHECK(mount("none", "p", "tmpfs", 0, NULL) == 0 && mkdir("p/in", 0755) == 0 && chdir("p/in") == 0 && in("p/in"), "a mount");
+    char x[2 * PATH_MAX];
+    snprintf(x, sizeof x, "%s/p", top);
+    CHECK(umount2(x, MNT_DETACH) == 0, "umount");
+    CHECK(touch("x") == 0 && access("x", F_OK) == 0, "in a mount taken off");
+    snprintf(x, sizeof x, "%s/p/in", top);
+    CHECK(access(x, F_OK) == -1, "the mount is gone");
+    /* Mounted over: still in the directory below, by its name. */
+    CHECK(chdir(top) == 0 && mkdir("p/o", 0755) == 0 && chdir("p/o") == 0 && touch("under") == 0, "chdir");
+    CHECK(mount("none", ".", "tmpfs", 0, NULL) == 0 && in("p/o") && access("under", F_OK) == 0 && access("/proc/self/cwd/under", F_OK) == 0, "mounted over");
+    snprintf(x, sizeof x, "%s/p/o", top);
+    CHECK(chdir("..") == 0 && in("p") && chdir(x) == 0 && access("under", F_OK) == -1, "out of it, and into the mount");
+    CHECK(chdir(top) == 0 && umount2(x, MNT_DETACH) == 0 && unlink("p/o/under") == 0 && rmdir(x) == 0, "clean");
+    /* By another name of the directory. */
+    CHECK(chdir(top) == 0 && mkdir("p/sub", 0755) == 0 && mount("p", "m", NULL, MS_BIND, NULL) == 0, "bind mount");
+    CHECK(chdir("m/sub") == 0 && in("m/sub") && abs_rename("p/sub", "p/new") == 0 && in("m/new"), "renamed by the other mount");
+    struct stat st;
+    snprintf(x, sizeof x, "%s/p/new", top);
+    CHECK(stat(".", &st) == 0 && rmdir(x) == 0, "removed by the other mount");
+    nowhere(st.st_ino, "removed by the other mount");
+    CHECK(chdir(top) == 0 && umount2("m", MNT_DETACH) == 0 && rmdir("m") == 0 && rmdir("p") == 0, "clean");
+}
+
+static void places(void) {
+    place_moves();
+    apart(place_roots, "places as root");
+}
+
 static const char *only;
 static int wanted(const char *what) {
     return !only || !strcmp(only, what);
@@ -352,7 +541,7 @@ static void check_dir(const char *dir) {
     char path[256];
     base = dir;
     snprintf(path, sizeof path, "%s/same_fileXXXXXX", dir);
-    if (!mkdtemp(path) || chdir(path)) {
+    if (!mkdtemp(path) || chdir(path) || !getcwd(top, sizeof top)) {
         printf("FAIL: %s: can't be written (errno %d)\n", dir, errno);
         fails++;
         return;
@@ -362,6 +551,7 @@ static void check_dir(const char *dir) {
     if (wanted("tmpfiles")) tmpfiles();
     if (wanted("stores")) stores();
     if (wanted("locks")) locks();
+    if (wanted("places")) places();
     CHECK(chdir("/") == 0 && rmdir(path) == 0, "something is left in %s", path);
 }
 

@@ -2137,9 +2137,13 @@ impl Kernel {
                 .as_ref()
                 .ok_or_else(|| SnapshotError::Busy("a filesystem context is checked out".into()))?;
             fs_contexts[idx as usize] = Some(img::FsCtxImage {
-                cwd: c.cwd.clone(),
+                cwd: c.cwd.to_string(),
                 umask: c.umask,
-                root: c.root.clone(),
+                root: c.root.to_string(),
+                gone: c.cwd.removed().map_or_else(Vec::new, |a| {
+                    vec![a.dev, a.inode, a.mode.into(), a.uid.into(), a.gid.into()]
+                }),
+                covered: c.cwd.covered().map(|p| p.to_string()).unwrap_or_default(),
             });
         }
 
@@ -2301,7 +2305,7 @@ impl Kernel {
             // For inspection.
             let cwd = sh.cwd_tables[i.fs]
                 .as_ref()
-                .map(|c| c.cwd.clone())
+                .map(|c| c.cwd.to_string())
                 .unwrap_or_default();
             let fds = sh.file_tables[i.files]
                 .as_ref()
@@ -3866,14 +3870,11 @@ impl Kernel {
             let c = c
                 .as_ref()
                 .ok_or_else(|| corrupt("a filesystem context is missing"))?;
+            // (Held once it's known whose they are.)
             sh.cwd_tables.push(Some(FsCtx {
-                cwd: c.cwd.clone(),
+                cwd: dir_named(&c.cwd),
                 umask: c.umask,
-                root: if c.root.is_empty() {
-                    "/".into()
-                } else {
-                    c.root.clone()
-                },
+                root: dir_named(&c.root),
             }));
         }
         // A counter at the end of its range overflows at its next use: no
@@ -4137,6 +4138,36 @@ impl Kernel {
         for dir in fd_load.dirs.borrow().iter() {
             vfs.hold(dir);
         }
+        // So are the tasks' own, in the mount namespace each is in.
+        let sh = self.shared.get_mut().unwrap();
+        let home = vfs.current_namespace();
+        for (i, (ctx, c)) in sh.cwd_tables.iter_mut().zip(&m.fs_contexts).enumerate() {
+            let of = sh.procs.iter().flatten().find(|p| p.info.fs == i);
+            let (Some(ctx), Some(c), Some(task)) = (ctx, c, of) else {
+                continue;
+            };
+            vfs.enter(task.info.ns.mnt, "/");
+            if &*ctx.root.get() != "/" {
+                vfs.hold(&ctx.root);
+            }
+            if let [dev, inode, mode, uid, gid, ..] = c.gone[..] {
+                let attrs = crate::fs::Attrs {
+                    uid: uid as u32,
+                    gid: gid as u32,
+                    inode,
+                    dev,
+                    nlink: 0,
+                    ..crate::fs::Attrs::new(crate::fs::NodeKind::Dir, mode as u32)
+                };
+                ctx.cwd = OpenPath::gone(&c.cwd, attrs);
+            } else if &*ctx.cwd.get() != "/" {
+                vfs.hold(&ctx.cwd);
+                if !c.covered.is_empty() {
+                    ctx.cwd.cover(&c.covered);
+                }
+            }
+        }
+        vfs.enter(home, "/");
         self.attached.restore(m).map_err(corrupt)?;
         Ok(())
     }
@@ -4161,6 +4192,14 @@ fn repatch_vdso32(mem: &mut GuestMemory, vcpu: &dyn Vcpu) -> bool {
     match crate::vcpu::vdso32::repatch_fast_entry(&mut b, entry) {
         Some(true) => mem.write_init(at, &b).is_ok(),
         _ => false,
+    }
+}
+
+/// A task's directory at `path`, by name for now.
+fn dir_named(path: &str) -> OpenPath {
+    match path {
+        "" | "/" => OpenPath::root(),
+        _ => path.into(),
     }
 }
 

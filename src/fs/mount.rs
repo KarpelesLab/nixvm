@@ -545,6 +545,11 @@ impl MountTable {
         self.parked.retain(|ns, _| *ns == 0 || in_use.contains(ns));
     }
 
+    /// The mount namespace calls are answered for ([`Self::enter`]).
+    pub(crate) fn current_namespace(&self) -> u32 {
+        self.current
+    }
+
     /// How many mount namespaces exist.
     #[must_use]
     pub fn namespace_count(&self) -> usize {

@@ -24,11 +24,11 @@
 
 use std::collections::BTreeMap;
 use std::io;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use super::{
-    DETACHED_MARK, GLOBAL_DIR, Mount, MountTable, SharedFs, enoent, fs_key, normalize,
-    path_has_prefix, path_strip, rel_below,
+    DETACHED_MARK, GLOBAL_DIR, Mount, MountTable, SharedFs, detached_root, enoent, fs_key,
+    normalize, path_has_prefix, path_strip, rel_below,
 };
 use crate::fs::{Attrs, MountFs};
 
@@ -56,13 +56,39 @@ struct At {
     place: Option<(SharedFs, String)>,
     /// What it was when it was removed.
     removed: Option<Attrs>,
+    /// The directory it was removed from, and its name there: where `..` of a
+    /// removed directory leads.
+    parent: Option<(OpenPath, String)>,
+    /// Its path from before something was mounted over it (or a directory
+    /// above it): `path` is through a hidden mount until that is off again.
+    covered: Option<Arc<str>>,
 }
 
 impl OpenPath {
+    /// The root directory of a mount namespace, by its name: whatever is
+    /// mounted there.
+    #[must_use]
+    pub fn root() -> Self {
+        static ROOT: OnceLock<OpenPath> = OnceLock::new();
+        ROOT.get_or_init(|| "/".into()).clone()
+    }
+
+    /// A directory that was at `path` when it was removed, and was `attrs`.
+    #[must_use]
+    pub fn gone(path: &str, attrs: Attrs) -> Self {
+        let open = Self::from(path);
+        open.0.at.lock().unwrap().removed = Some(attrs);
+        open
+    }
+
     /// The path the file is at now.
     #[must_use]
     pub fn get(&self) -> Arc<str> {
-        Arc::clone(&self.0.at.lock().unwrap().path)
+        let at = self.0.at.lock().unwrap();
+        match &at.parent {
+            Some((dir, name)) => join(dir.get().trim_end_matches('/'), name).into(),
+            None => Arc::clone(&at.path),
+        }
     }
 
     /// The attributes it had when it was removed, if it has been.
@@ -77,8 +103,43 @@ impl OpenPath {
         self.0.at.lock().unwrap().ns
     }
 
+    /// The path it is known by while something is mounted over it.
+    #[must_use]
+    pub fn covered(&self) -> Option<Arc<str>> {
+        self.0.at.lock().unwrap().covered.clone()
+    }
+
+    /// `path` is what [`Self::covered`] says from now on.
+    pub fn cover(&self, path: &str) {
+        self.0.at.lock().unwrap().covered = Some(path.into());
+    }
+
+    /// Its path in its mount namespace as the guest is told it: with
+    /// `(unreachable)` before the path in the mount it is on when no path
+    /// leads to that, as Linux does.
+    #[must_use]
+    pub fn shown(&self) -> String {
+        if let Some(path) = self.covered() {
+            return path.to_string();
+        }
+        let path = self.get();
+        match detached_root(&path) {
+            Some(root) if path.len() == root.len() => "(unreachable)/".to_string(),
+            Some(root) => format!("(unreachable){}", &path[root.len()..]),
+            None => path.to_string(),
+        }
+    }
+
     fn place(&self) -> Option<(SharedFs, String)> {
         self.0.at.lock().unwrap().place.clone()
+    }
+}
+
+/// No file, by no name.
+impl Default for OpenPath {
+    fn default() -> Self {
+        static NONE: OnceLock<OpenPath> = OnceLock::new();
+        NONE.get_or_init(|| "".into()).clone()
     }
 }
 
@@ -94,6 +155,8 @@ impl From<&str> for OpenPath {
                 read_only: false,
                 place: None,
                 removed: None,
+                parent: None,
+                covered: None,
             }),
         }))
     }
@@ -201,8 +264,45 @@ impl MountTable {
             read_only: m.read_only,
             place: Some((Arc::clone(&m.fs), r.rel.clone())),
             removed: None,
+            parent: None,
+            covered: None,
         };
         self.open.add(key, &name.0);
+    }
+
+    /// Take hold of the directory at `abs_path`, for a task that is to work in
+    /// it. The root is a name still ([`OpenPath::root`]), and a directory
+    /// come to through a hidden mount is found through another if one shows
+    /// it (`..` from a directory mounted over).
+    pub fn open_dir(&mut self, abs_path: &str) -> OpenPath {
+        if normalize(abs_path) == "/" {
+            return OpenPath::root();
+        }
+        let open = self.open_path(abs_path);
+        let Some((fs, rel)) = open.place() else {
+            return open;
+        };
+        if detached_root(&open.get()).is_none() {
+            return open;
+        }
+        let seen = self.mounts.iter().rev().find_map(|m| {
+            let path = through(m, &fs, &rel).filter(|p| detached_root(p).is_none())?;
+            let i = leads(&self.mounts, &fs, &rel, &path)?;
+            Some((path, i))
+        });
+        match seen {
+            Some((path, _)) if path == "/" => return OpenPath::root(),
+            Some((path, i)) => {
+                let m = &self.mounts[i];
+                let mut at = open.0.at.lock().unwrap();
+                at.mount = m.id;
+                at.subdir.clone_from(&m.subdir);
+                at.read_only = m.read_only;
+                at.path = path.into();
+            }
+            None => {}
+        }
+        open
     }
 
     /// A hold of the same file for the tasks of mount namespace `ns`, whose
@@ -331,6 +431,7 @@ impl MountTable {
         for (_, opens) in self.open.take(key, rel, false) {
             for open in opens {
                 let mut at = open.at.lock().unwrap();
+                at.parent = self.hold_parent(&at, fs, rel);
                 at.place = None;
                 at.path = format!("{}{REMOVED}", at.path).into();
                 at.removed = attrs.map(|a| Attrs {
@@ -340,6 +441,26 @@ impl MountTable {
                 });
             }
         }
+    }
+
+    /// A hold of the directory the node at `rel` of filesystem `fs` is in, for
+    /// one that was open as `at` says, and what the node is called there once
+    /// removed. `None` for the root of what its mount shows.
+    fn hold_parent(&mut self, at: &At, fs: &SharedFs, rel: &str) -> Option<(OpenPath, String)> {
+        let (dir, name) = rel.rsplit_once('/').unwrap_or(("", rel));
+        path_strip(dir, &at.subdir)?;
+        let path = at.path.rsplit_once('/')?.0;
+        let open = Arc::new(Open {
+            at: Mutex::new(At {
+                path: if path.is_empty() { "/" } else { path }.into(),
+                place: Some((Arc::clone(fs), dir.to_string())),
+                covered: None,
+                ..at.clone()
+            }),
+        });
+        let key = (Arc::as_ptr(fs).cast::<()>() as usize, dir.to_string());
+        self.open.add(key, &open);
+        Some((OpenPath(open), format!("{name}{REMOVED}")))
     }
 
     /// Whether anything has the node at `rel` of filesystem `fs` open.
@@ -382,23 +503,21 @@ impl MountTable {
         } else {
             return; // a namespace nobody is in any more
         };
-        let leads = |list: &[Mount], path: &str| {
-            Self::owner(list, path).filter(|&i| {
-                let m = &list[i];
-                Arc::ptr_eq(&m.fs, &fs) && m.fs_path(rel_below(path, &m.point)) == rel
-            })
-        };
-        if !moved && leads(list, &at.path).is_some() {
+        if moved {
+            at.covered = None;
+        } else if let Some(path) = at.covered.clone()
+            && let Some(i) = leads(list, &fs, &rel, &path)
+        {
+            at.mount = list[i].id;
+            at.subdir.clone_from(&list[i].subdir);
+            at.path = path;
+            at.covered = None;
+            return;
+        }
+        if !moved && leads(list, &fs, &rel, &at.path).is_some() {
             return;
         }
         // The one it was opened through first, then those as writable.
-        let through = |m: &Mount| -> Option<String> {
-            if !Arc::ptr_eq(&m.fs, &fs) {
-                return None;
-            }
-            let below = path_strip(&rel, &m.subdir)?;
-            Some(normalize(&format!("{}/{below}", m.point)))
-        };
         let own = list.iter().filter(|m| m.id == at.mount);
         let others = list
             .iter()
@@ -406,12 +525,23 @@ impl MountTable {
             .filter(|m| m.id != at.mount && m.read_only == at.read_only);
         let found = own
             .chain(others)
-            .filter_map(through)
-            .find_map(|p| leads(list, &p).map(|i| (p, i)));
+            .filter_map(|m| through(m, &fs, &rel))
+            .find_map(|p| leads(list, &fs, &rel, &p).map(|i| (p, i)));
+        // Where it still is, though a mount hides it.
+        let covered = list
+            .iter()
+            .find(|m| m.id == at.mount && detached_root(&m.point).is_none())
+            .and_then(|m| through(m, &fs, &rel));
+        if let Some(path) = covered {
+            at.covered = Some(path.into());
+        }
         if let Some((path, i)) = found {
             let m = &list[i];
             at.mount = m.id;
             at.subdir.clone_from(&m.subdir);
+            if detached_root(&path).is_none() {
+                at.covered = None;
+            }
             at.path = path.into();
             return;
         }
@@ -442,6 +572,25 @@ impl MountTable {
         drop(at);
         self.forget_resolved();
     }
+}
+
+/// The path to the node at `rel` of filesystem `fs` through mount `m`, if
+/// that shows it.
+fn through(m: &Mount, fs: &SharedFs, rel: &str) -> Option<String> {
+    if !Arc::ptr_eq(&m.fs, fs) {
+        return None;
+    }
+    let below = path_strip(rel, &m.subdir)?;
+    Some(normalize(&format!("{}/{below}", m.point)))
+}
+
+/// The mount of `list` that `path` goes through, if that leads to the node at
+/// `rel` of filesystem `fs`.
+fn leads(list: &[Mount], fs: &SharedFs, rel: &str, path: &str) -> Option<usize> {
+    MountTable::owner(list, path).filter(|&i| {
+        let m = &list[i];
+        Arc::ptr_eq(&m.fs, fs) && m.fs_path(rel_below(path, &m.point)) == rel
+    })
 }
 
 /// What `/proc/<pid>/fd` calls a removed node ends in.
@@ -576,6 +725,36 @@ mod tests {
         drop(f);
         t.collect_detached(&[]);
         assert!(t.mounts.len() < n);
+    }
+
+    #[test]
+    fn a_directory_mounted_over_keeps_its_name() {
+        let mut t = table();
+        let d = t.open_dir("/m/d");
+        t.mount_guest("/m", Box::new(TmpFs::new()));
+        assert_ne!(&*d.get(), "/m/d");
+        assert_eq!(d.shown(), "/m/d");
+        assert!(t.stat(&format!("{}/f", d.get())).is_some());
+        // Unmounted, it's reached by that name again.
+        t.unmount("/m", true).unwrap();
+        assert_eq!((&*d.get(), d.covered()), ("/m/d", None));
+        // Its own mount taken off, by none.
+        t.unmount("/m", true).unwrap();
+        assert_eq!(d.shown(), "(unreachable)/d");
+        assert!(t.stat(&format!("{}/f", d.get())).is_some());
+    }
+
+    #[test]
+    fn a_removed_directory_knows_its_parent() {
+        let mut t = table();
+        t.mkdir("/m/d/e", 0o755).unwrap();
+        let e = t.open_dir("/m/d/e");
+        t.rmdir("/m/d/e").unwrap();
+        assert_eq!(&*e.get(), "/m/d/e (deleted)");
+        t.rename("/m/d", "/m/x").unwrap();
+        assert_eq!(&*e.get(), "/m/x/e (deleted)");
+        assert_eq!(t.resolve_dotdot(&e.get(), ".."), "/m/x");
+        assert!(t.stat(&e.get()).is_none() && e.removed().is_some());
     }
 
     #[test]

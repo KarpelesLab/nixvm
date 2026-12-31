@@ -2,7 +2,8 @@
 // lock the parent holds, with a child blocked waiting for both; an OFD lock;
 // fcntl owner and signal; an open file that was unlinked; a shared mapping of
 // a file that has another name since; locks taken through a bind mount that is
-// mounted over since. Prints "ready"
+// mounted over since; and working directories: one renamed, one removed, one
+// mounted over. Prints "ready"
 // once set up, then sleeps; what it prints after must be the same whether or
 // not it was snapshotted and restored meanwhile.
 #define _GNU_SOURCE
@@ -28,6 +29,31 @@ static struct flock getlk(int fd, int cmd, short type, off_t start, off_t len) {
     struct flock fl = {.l_type = type, .l_whence = SEEK_SET, .l_start = start, .l_len = len};
     fcntl(fd, cmd, &fl);
     return fl;
+}
+
+// A child in directory `dir`, which says where it is once a byte comes through
+// `go`, whatever became of the directory in the meantime.
+static pid_t place(const char *dir, int go[2]) {
+    char c, buf[256];
+    int there[2];
+    pipe(there);
+    pid_t pid = fork();
+    if (pid) {
+        close(there[1]);
+        read(there[0], &c, 1);
+        close(there[0]);
+        return pid;
+    }
+    if (chdir(dir) || write(there[1], "x", 1) != 1 || read(go[0], &c, 1) != 1)
+        _exit(1);
+    struct stat st;
+    int gone = !getcwd(buf, sizeof buf);
+    printf("%s: %s, ", dir, gone ? strerror(errno) : buf);
+    printf("%s, ", stat(".", &st) ? strerror(errno) : st.st_nlink ? "there" : "no links");
+    printf("%s, ", access("file", F_OK) ? "empty" : "its file");
+    printf("%s\n", chdir("..") || !getcwd(buf, sizeof buf) ? strerror(errno) : buf);
+    fflush(stdout);
+    _exit(0);
 }
 
 int main(void) {
@@ -59,6 +85,21 @@ int main(void) {
     int bound = open("/tmp/b/lockf", O_CREAT | O_RDWR, 0644);
     if (flock(bound, LOCK_EX) || setlk(bound, F_SETLK, F_WRLCK, 0, 0) || mount("none", "/tmp/b", "tmpfs", 0, NULL))
         return 97;
+    // Three to be in directories that are moved, removed and mounted over.
+    const char *dirs[] = {"/tmp/moved", "/tmp/removed", "/tmp/over"};
+    int gos[3][2];
+    pid_t places[3];
+    for (int i = 0; i < 3; i++) {
+        char name[64];
+        mkdir(dirs[i], 0755);
+        snprintf(name, sizeof name, "%s/file", dirs[i]);
+        if (i != 1)
+            close(open(name, O_CREAT | O_RDWR, 0644));
+        pipe(gos[i]);
+        places[i] = place(dirs[i], gos[i]);
+    }
+    if (rename("/tmp/moved", "/tmp/to") || rmdir("/tmp/removed") || mount("none", "/tmp/over", "tmpfs", 0, NULL))
+        return 98;
 
     int go[2];
     pipe(go);
@@ -106,6 +147,14 @@ int main(void) {
     pread(u, buf, sizeof buf - 1, 0);
     struct stat s;
     printf("unlinked: %s, name %s\n", buf, stat("/tmp/gone", &s) ? "gone" : "there");
+
+    // (Renamed again now.)
+    mkdir("/tmp/up", 0755);
+    rename("/tmp/to", "/tmp/up/to");
+    for (int i = 0; i < 3; i++) {
+        write(gos[i][1], "x", 1);
+        waitpid(places[i], NULL, 0);
+    }
 
     strcpy(map, "stored");
     munmap(map, 4096);

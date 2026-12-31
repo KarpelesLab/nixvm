@@ -671,6 +671,12 @@ record! {
         1 => cwd: String,
         2 => umask: u32,
         3 => root: String,
+        /// The working directory has been removed: its device, inode, mode,
+        /// owner and group. Empty for one that is there.
+        4 => gone: Vec<u64>,
+        /// The path the working directory was at before something was mounted
+        /// over it (then `cwd` is through a hidden mount), else empty.
+        5 => covered: String,
     }
 }
 

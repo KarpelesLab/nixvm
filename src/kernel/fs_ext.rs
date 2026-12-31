@@ -9,7 +9,7 @@
 //! and either succeed or report the benign "unset" error.
 
 use crate::abi::errno::Errno;
-use crate::fs::{MountTable, NodeKind};
+use crate::fs::{MountTable, NodeKind, OpenPath};
 use crate::vcpu::GuestMemory;
 
 use super::{AT_FDCWD, Fd, Kernel, ServiceCtx, Shared, err, io_errno, read_path, stat};
@@ -321,7 +321,7 @@ impl Kernel {
         };
         match vfs.stat(&abs) {
             Some(st) if st.kind == NodeKind::Dir => {
-                cx.cur.root = abs;
+                cx.cur.root = vfs.open_dir(&abs);
                 0
             }
             Some(_) => err(Errno::ENOTDIR),
@@ -329,10 +329,9 @@ impl Kernel {
         }
     }
 
-    /// `pivot_root(new_root, put_old)`: swap the namespace's root. Paths the kernel
-    /// holds on the namespace's tasks' behalf (working directories, programs) are
-    /// names, not references, so they're rewritten to match; the mount table
-    /// sees to the open files' itself.
+    /// `pivot_root(new_root, put_old)`: swap the namespace's root. The programs
+    /// of the namespace's tasks are names, not references, so they're rewritten
+    /// to match; the mount table sees to what is held open itself.
     pub(super) fn sys_pivot_root(
         &self,
         sh: &mut Shared,
@@ -345,7 +344,7 @@ impl Kernel {
             return err(Errno::EPERM);
         }
         // From inside a chroot this isn't allowed, as on Linux.
-        if cx.cur.root != "/" || cx.cur.ns.mnt == 0 {
+        if &*cx.cur.root.get() != "/" || cx.cur.ns.mnt == 0 {
             return err(Errno::EINVAL);
         }
         let (Some(new_root), Some(put_old)) = (read_path(mem, new_root), read_path(mem, put_old))
@@ -372,37 +371,39 @@ impl Kernel {
                 None => return err(Errno::ENOENT),
             }
         }
+        let ns = cx.cur.ns.mnt;
+        let mut cwds = Vec::new();
+        for p in sh.procs.iter().flatten() {
+            if p.info.ns.mnt == ns {
+                cwds.push(p.info.fs);
+            }
+        }
+        cwds.sort_unstable();
+        cwds.dedup();
+        let mut dirs = vec![&mut cx.cur.cwd];
+        for (i, fs) in sh.cwd_tables.iter_mut().enumerate() {
+            if let Some(fs) = fs.as_mut().filter(|_| cwds.binary_search(&i).is_ok()) {
+                dirs.extend([&mut fs.cwd, &mut fs.root]);
+            }
+        }
+        let were: Vec<_> = dirs.iter().map(|d| d.get()).collect();
         let map = match vfs.pivot_root(&new_root, &put_old) {
             Ok(map) => map,
             Err(e) => return io_errno(&e),
         };
         drop(vfs);
-        let ns = cx.cur.ns.mnt;
-        // A working directory at the old root moves to the new one rather than with
+        // What is at the new root is at `/`, by that name, though the old root may
+        // be on top there. A directory at the old root is too, rather than with
         // the old root, which is what makes `pivot_root(".", ".")` usable.
-        let moved = |path: &str| {
-            if path == "/" {
-                "/".to_string()
-            } else {
-                map.translate(path)
+        for (dir, was) in dirs.into_iter().zip(were) {
+            if &*was != "/" && map.translate(&was) == "/" {
+                *dir = OpenPath::root();
             }
-        };
-        cx.cur.cwd = moved(&cx.cur.cwd);
+        }
         cx.cur.exe = map.translate(&cx.cur.exe);
-        let mut cwds = Vec::new();
         for p in sh.procs.iter_mut().flatten() {
             if p.info.ns.mnt == ns {
                 p.info.exe = map.translate(&p.info.exe);
-                cwds.push(p.info.fs);
-            }
-        }
-        // Threads sharing a working directory should move it exactly once.
-        cwds.sort_unstable();
-        cwds.dedup();
-        for c in cwds {
-            if let Some(Some(fs)) = sh.cwd_tables.get_mut(c) {
-                fs.cwd = moved(&fs.cwd);
-                fs.root = moved(&fs.root);
             }
         }
         0
@@ -457,16 +458,18 @@ impl Kernel {
             Err(e) => return io_errno(&e),
         };
         let ns = cx.cur.ns.mnt;
-        // A chroot inside the detached tree still names the original
-        // directory, even if the same path exists on the layer underneath.
-        // The namespace root stays at / when dropping a stacked old root.
-        let move_root = |root: &mut String| {
-            if root != "/" {
-                *root = moved.translate(root);
+        // What is held in the detached tree still is. A working directory at `/`
+        // is there by name, and goes with a stacked old root that is dropped;
+        // the root itself stays.
+        let mut go_along = |cwd: &mut OpenPath| {
+            if &*cwd.get() == "/" {
+                let to = moved.translate("/");
+                if to != "/" {
+                    *cwd = vfs.open_path(&to);
+                }
             }
         };
-        move_root(&mut cx.cur.root);
-        cx.cur.cwd = moved.translate(&cx.cur.cwd);
+        go_along(&mut cx.cur.cwd);
         let mut cwds = Vec::new();
         for p in sh.procs.iter().flatten() {
             if p.info.ns.mnt == ns {
@@ -475,8 +478,7 @@ impl Kernel {
         }
         for c in cwds {
             if let Some(Some(fs)) = sh.cwd_tables.get_mut(c) {
-                fs.cwd = moved.translate(&fs.cwd);
-                move_root(&mut fs.root);
+                go_along(&mut fs.cwd);
             }
         }
         Self::collect_unused_hidden_mounts(sh, cx, &mut vfs);
@@ -486,14 +488,14 @@ impl Kernel {
     /// Drop the hidden mounts (detached, or carried across `setns`) that no open
     /// file, mapping or working directory refers to any more.
     pub(super) fn collect_unused_hidden_mounts(sh: &Shared, cx: &ServiceCtx, vfs: &mut MountTable) {
-        let in_use: Vec<&str> = sh
+        let in_use: Vec<_> = sh
             .cwd_tables
             .iter()
             .flatten()
-            .flat_map(|fs| [fs.cwd.as_str(), fs.root.as_str()])
-            .chain([cx.cur.cwd.as_str(), cx.cur.root.as_str()])
+            .flat_map(|fs| [fs.cwd.get(), fs.root.get()])
+            .chain([cx.cur.cwd.get(), cx.cur.root.get()])
             .collect();
-        vfs.collect_detached(&in_use);
+        vfs.collect_detached(&in_use.iter().map(|p| &**p).collect::<Vec<_>>());
     }
 
     /// The task just joined mount namespace `cx.cur.ns.mnt` from `old`: keep its
@@ -668,7 +670,12 @@ impl Kernel {
             "exe" => {
                 return (!cx.cur.exe.is_empty()).then(|| Self::as_seen_from_root(cx, &cx.cur.exe));
             }
-            "cwd" => return Some(Self::as_seen_from_root(cx, &cx.cur.cwd)),
+            // (Only `getcwd` says that it is unreachable.)
+            "cwd" => {
+                let shown = Self::cwd_shown(cx, &cx.cur.cwd);
+                let path = shown.strip_prefix("(unreachable)").unwrap_or(&shown);
+                return Some(path.to_string());
+            }
             "root" => return Some("/".to_string()),
             _ => {}
         }
@@ -815,7 +822,7 @@ impl Kernel {
             comm: cx.cur.comm.clone(),
             cmdline: cx.cur.cmdline.clone(),
             exe: Self::as_seen_from_root(cx, &cx.cur.exe),
-            cwd: Self::as_seen_from_root(cx, &cx.cur.cwd),
+            cwd: Self::as_seen_from_root(cx, &cx.cur.cwd.get()),
             pid: self.visible_pid(cx, cx.cur.tgid) as u32,
             ppid: self.visible_pid(cx, cx.cur.ppid) as u32,
             owner: {
@@ -1446,7 +1453,7 @@ impl Kernel {
             };
             if rel.is_empty() && flags & AT_EMPTY_PATH != 0 {
                 if dirfd == super::AT_FDCWD {
-                    Ok(cx.cur.cwd.clone())
+                    Ok(cx.cur.cwd.to_string())
                 } else {
                     of_fd(cx)
                 }
@@ -1628,7 +1635,7 @@ impl Kernel {
             if dirfd != AT_FDCWD {
                 return self.sys_fchown(vfs, cx, dirfd as u64, uid, gid);
             }
-            cx.cur.cwd.clone()
+            cx.cur.cwd.to_string()
         } else {
             match self.lookup_at(vfs, cx, dirfd, &rel, flags & AT_SYMLINK_NOFOLLOW == 0) {
                 Ok(p) => p,
@@ -1823,7 +1830,7 @@ impl Kernel {
                 return err(Errno::ENOENT);
             }
             if dirfd as i32 == AT_FDCWD as i32 {
-                cx.cur.cwd.clone()
+                cx.cur.cwd.to_string()
             } else {
                 match cx.cur.fds.get(dirfd as i32) {
                     Some(Fd::File { path, .. } | Fd::Dir { path, .. }) => path.to_string(),

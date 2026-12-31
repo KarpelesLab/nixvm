@@ -582,7 +582,7 @@ impl Kernel {
                 Ok(st) => st,
                 Err(e) => return Call::done(e, Post::Bsd),
             };
-            abs = Some(Self::under_root(&cx.cur.root, &v.on));
+            abs = Some(Self::under_root(&cx.cur.root.get(), &v.on));
             vol = Some(v);
         }
         let seen = abs.as_deref().map(|p| Self::as_seen_from_root(cx, p));

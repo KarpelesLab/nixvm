@@ -271,7 +271,7 @@ impl Kernel {
             vfs.walk_dirs(None, &inside, &mut |a| who.permission(a, MAY_EXEC))
         } else {
             let base = if dirfd == AT_FDCWD {
-                cx.cur.cwd.clone()
+                cx.cur.cwd.to_string()
             } else {
                 match cx.cur.fds.get(dirfd as i32) {
                     Some(Fd::Dir { path, .. }) => path.to_string(),

@@ -930,8 +930,11 @@ impl Kernel {
         let (Ok(dev), Ok(_kind)) = (mem.read_u32(a[2]), mem.read_u32(a[2] + 4)) else {
             return Call::fail(Errno::EFAULT);
         };
-        let mut held: Vec<String> =
-            vec![cx.cur.exe.clone(), cx.cur.cwd.clone(), cx.cur.root.clone()];
+        let mut held: Vec<String> = vec![
+            cx.cur.exe.clone(),
+            cx.cur.cwd.to_string(),
+            cx.cur.root.to_string(),
+        ];
         for (_, fd) in cx.cur.fds.iter() {
             if let Fd::File { path, .. } | Fd::Dir { path, .. } = fd {
                 held.push(path.to_string());
@@ -939,7 +942,7 @@ impl Kernel {
         }
         let found = {
             let mut vfs = self.vfs_for(cx);
-            let root = cx.cur.root.clone();
+            let root = cx.cur.root.to_string();
             held.extend(
                 vfs.listing()
                     .into_iter()

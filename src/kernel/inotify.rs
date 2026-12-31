@@ -268,7 +268,7 @@ impl Kernel {
         let at = WatchPath {
             path: abs.clone(),
             mnt_ns: cx.cur.ns.mnt,
-            root: cx.cur.root.clone(),
+            root: cx.cur.root.to_string(),
         };
         match self
             .fsnotify
