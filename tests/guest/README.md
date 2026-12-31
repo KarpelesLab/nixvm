@@ -50,6 +50,8 @@ the open file, whatever becomes of its names) runs the same way, in the
 directories named or `/tmp` and `/mnt`; with `unshare -Urm ./open_files` it also
 checks bind mounts, unmounts and mounts over an open file. So does `same_file`
 (a file is one, however it's reached).
+`busy_text` runs as anyone: when a program can't be written and a file that is
+written can't be run (`ETXTBSY`), which 6.11 and 6.12 did otherwise.
 `userns_caps` and `sandbox_fs` run as anyone, making their own user namespaces;
 as root `userns_caps` also checks how dropping uid 0 drops capabilities, so CI
 runs both as root on the runner, and they're worth running as an ordinary user too.

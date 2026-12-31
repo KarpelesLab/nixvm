@@ -726,6 +726,15 @@ impl Kernel {
                 let mut read = |off, buf: &mut [u8]| vfs.read_open(&file, off, buf);
                 Self::pc_populate(&mut read, obj, v.pgoff, v.pages, 0)
                     .map_err(|_| out_of_memory())?;
+                // (Of a file open for writing: a private one may have been
+                // too, which isn't told.)
+                if v.shared
+                    && v.maywrite
+                    && super::super::memfd_display(&path).is_none()
+                    && let Some(a) = vfs.stat_open(&file)
+                {
+                    self.count_writer(&file, &a);
+                }
                 Some(file)
             };
             mem.map_file(

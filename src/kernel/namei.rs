@@ -571,8 +571,10 @@ impl Kernel {
                         Self::detour(cx, Detour::Ns(rel))
                     });
                 }
-                // What the caller holds itself, by what that is now.
-                if let Some(to) = self.own_link(cx, &rel) {
+                // What the caller holds itself, by what that is now, and
+                // what others do that has no name.
+                let to = self.own_link(cx, &rel);
+                if let Some(to) = to.or_else(|| Self::held_link(cx, &rel)) {
                     let path = match to {
                         OwnLink::Path(path) => path,
                         OwnLink::Fd(n) if last => {
@@ -640,6 +642,13 @@ impl Kernel {
         (pid > 0 && vfs.proc_path(&link) == Some("self")).then_some((pid, tail))
     }
 
+    /// The file with no name that the magic link `rel` of another task leads
+    /// to, once the view of `/proc` has that task.
+    fn held_link(cx: &ServiceCtx, rel: &str) -> Option<OwnLink> {
+        let mut view = cx.proc_view.as_ref()?.lock().unwrap();
+        view.as_procfs_mut()?.held(rel).map(OwnLink::Path)
+    }
+
     /// What the magic link `rel` of a procfs leads to, if it's the caller's
     /// own `/proc/<pid>/{exe,cwd,root,fd/N}`.
     fn own_link(&self, cx: &ServiceCtx, rel: &str) -> Option<OwnLink> {
@@ -659,7 +668,7 @@ impl Kernel {
             None => tail,
         };
         let path = match tail {
-            "exe" => cx.cur.exe.as_str().into(),
+            "exe" => cx.cur.exe_path().as_str().into(),
             "cwd" => cx.cur.cwd.clone(),
             "root" => cx.cur.root.clone(),
             _ => {

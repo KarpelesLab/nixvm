@@ -44,6 +44,8 @@ pub(super) struct Orphan {
     node: (u64, u64),
     /// Made by `O_TMPFILE` without `O_EXCL`: `linkat` may give it a name.
     pub(super) linkable: bool,
+    /// The last name it had, if it had one.
+    name: Option<String>,
 }
 
 impl Kernel {
@@ -56,6 +58,7 @@ impl Kernel {
             file,
             node,
             linkable,
+            name: None,
         });
     }
 
@@ -104,7 +107,17 @@ impl Kernel {
             Err(_) => vfs.rename(path, &local).map(|()| local)?,
         };
         self.add_orphan(vfs, &hidden, false);
+        if let Some(o) = self.orphans.lock().unwrap().last_mut() {
+            o.name = Some(path.to_string());
+        }
         Ok(hidden)
+    }
+
+    /// The last name of the file with no name but `hidden`, a hidden one.
+    pub(super) fn orphan_name(&self, hidden: &str) -> Option<String> {
+        let orphans = self.orphans.lock().unwrap();
+        let orphan = orphans.iter().find(|o| *o.file.get() == *hidden)?;
+        orphan.name.clone()
     }
 
     /// Remove file `path`, which lives on for whatever has it open.
@@ -343,8 +356,12 @@ impl Kernel {
         };
         self.own_new_node(vfs, cx, &hidden);
         self.add_orphan(vfs, &hidden, flags & super::namei::O_EXCL == 0);
+        let path = vfs.open_path(&hidden);
+        if let Some(a) = vfs.stat(&hidden) {
+            self.count_writer(&path, &a);
+        }
         let fd = cx.cur.fds.alloc(Fd::File {
-            path: vfs.open_path(&hidden),
+            path,
             offset: super::FileOffset::new(0),
             readable: flags & O_ACCMODE == 2,
             writable: true,

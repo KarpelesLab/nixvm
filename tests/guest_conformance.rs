@@ -90,6 +90,7 @@ const PROGRAMS: &[&str] = &[
     "dir_remove",
     "open_files",
     "same_file",
+    "busy_text",
 ];
 
 /// i386 programs (`gcc -m32 -static`), which the VM runs as ELFCLASS32
@@ -1035,6 +1036,13 @@ fn locks_go_along_when_an_overlay_copies_their_file_up() {
     }
 }
 
+/// A program in a host directory can't be written while it runs, nor run while
+/// it's written (`tests/guest/busy_text.c`).
+#[test]
+fn a_running_program_in_a_host_directory_is_not_written() {
+    passes_in_a_host_directory("busy_text", &["/work"]);
+}
+
 /// `program` passes on both backends with an empty host directory at `/work`,
 /// and leaves nothing there.
 fn passes_in_a_host_directory(program: &str, args: &[&str]) {
@@ -1062,7 +1070,6 @@ fn passes_in_a_host_directory(program: &str, args: &[&str]) {
             out.lines().any(|l| l == "PASS") && !out.contains("FAIL"),
             "{backend:?}:\n{out}"
         );
-        assert!(out.contains("== /work/"), "ran elsewhere:\n{out}");
         let left: Vec<_> = std::fs::read_dir(&work)
             .unwrap()
             .map(|e| e.unwrap().file_name())

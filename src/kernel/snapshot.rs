@@ -2249,7 +2249,7 @@ impl Kernel {
                 oom_score_adj: i.oom_score_adj.load(std::sync::atomic::Ordering::Relaxed),
                 affinity: i.affinity,
                 comm: i.comm.clone(),
-                exe: i.exe.clone(),
+                exe: self.exe_saved(i),
                 cmdline: Bytes(i.cmdline.clone()),
                 auxv: Bytes(i.auxv.clone()),
                 // x86-64's as the CPU has it (the program may have written
@@ -2331,7 +2331,7 @@ impl Kernel {
                     .filter(|a| !a.is_empty())
                     .map(|a| String::from_utf8_lossy(a).into_owned())
                     .collect(),
-                exe: i.exe.clone(),
+                exe: self.open_name(&i.exe_path()),
                 cwd,
                 state: doing,
                 fds,
@@ -3597,6 +3597,7 @@ impl Kernel {
         kernel.load_task_state(&machine, task_state.as_ref(), &listeners)?;
         ipc::load_shm(&mut kernel, &machine, shm_frames)?;
         kernel.load_ns(ns_img.as_ref())?;
+        kernel.hold_programs();
         // A cgroup2 mount shows the hierarchy from one of its cgroups down.
         {
             let tree = kernel.cgroups.lock().unwrap();
@@ -3772,7 +3773,14 @@ impl Kernel {
                     let off = FileOffset::new(o.pos);
                     off.set_append(o.append);
                     off.set_noatime(o.noatime);
-                    (off, vfs.open_path(&o.path), o)
+                    let path = vfs.open_path(&o.path);
+                    if o.writable
+                        && super::memfd_display(&o.path).is_none()
+                        && let Some(a) = vfs.stat_open(&path)
+                    {
+                        self.count_writer(&path, &a);
+                    }
+                    (off, path, o)
                 })
                 .collect()
         };

@@ -26,7 +26,7 @@
 use std::fmt::Write as _;
 use std::io;
 
-use super::{Attrs, DirEntry, MountFs, NodeKind};
+use super::{Attrs, DirEntry, MountFs, NodeKind, OpenPath};
 
 /// Unix mode type bit for a directory.
 const S_IFDIR: u32 = 0o040_000;
@@ -797,6 +797,8 @@ pub struct ProcData {
     pub cwd: String,
     /// What the `self/root` symlink reads as.
     pub root: String,
+    /// See [`ProcSelf::held`].
+    pub held: Vec<(String, OpenPath)>,
     /// Body of `self/maps`. Empty means "not injected"; a minimal plausible
     /// map (image + heap + stack) is synthesized instead.
     pub maps: String,
@@ -894,6 +896,7 @@ impl Default for ProcData {
             exe: "/bin/busybox".to_string(),
             cwd: "/".to_string(),
             root: "/".to_string(),
+            held: Vec::new(),
             maps: String::new(),
             comm: "nixvm".to_string(),
             argv0: "busybox".to_string(),
@@ -953,6 +956,9 @@ pub struct ProcSelf {
     pub exe: String,
     pub cwd: String,
     pub root: String,
+    /// Those of its links (`exe`, `cwd`, `root`, `fd/<n>`) that don't read as
+    /// a path of the file they lead to, which has none any more, and the file.
+    pub held: Vec<(String, OpenPath)>,
     pub pid: u32,
     pub ppid: u32,
     /// The reader's effective ids as the VM sees them, which own `self/`.
@@ -1128,6 +1134,18 @@ impl ProcFs {
         self.others.iter_mut().find(|o| o.data.pid == pid)
     }
 
+    /// The file another task's link `rel` leads to, if its
+    /// text doesn't say ([`ProcSelf::held`]).
+    pub(crate) fn held(&mut self, rel: &str) -> Option<OpenPath> {
+        let link = {
+            let (_, tail) = self.other_task(rel)?;
+            tail.to_string()
+        };
+        let of = self.other_view(rel)?;
+        let (_, path) = of.data.held.iter().find(|(l, _)| *l == link)?;
+        Some(path.clone())
+    }
+
     /// Build a procfs whose `cpuinfo`/`stat` render the CPUs `res` has
     /// online and whose `meminfo` tells its memory, as they change while the
     /// VM runs ([`crate::resources`]).
@@ -1180,6 +1198,7 @@ impl ProcFs {
         d.exe = live.exe;
         d.cwd = live.cwd;
         d.root = live.root;
+        d.held = live.held;
         d.pid = live.pid;
         d.ppid = live.ppid;
         d.owner = live.owner;
@@ -2586,6 +2605,7 @@ mod tests {
             exe: "/usr/bin/prog".to_string(),
             cwd: "/home/user".to_string(),
             root: "/".to_string(),
+            held: Vec::new(),
             maps: String::new(),
             comm: "prog".to_string(),
             argv0: "prog".to_string(),
@@ -2825,6 +2845,7 @@ mod tests {
             exe: "/bin/myprog".to_string(),
             cwd: "/tmp".to_string(),
             root: "/".to_string(),
+            held: Vec::new(),
             pid: 7,
             ppid: 3,
             owner: (0, 0),

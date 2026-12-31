@@ -87,6 +87,7 @@ pub(crate) mod stats;
 mod sys_misc;
 #[cfg(test)]
 mod testutil;
+mod text;
 mod time;
 mod uio;
 mod unavailable;
@@ -664,6 +665,9 @@ struct ProcInfo {
     /// Absolute path of the running program (last `execve`, or the initial image),
     /// for the `/proc/self/exe` symlink. Empty until set.
     exe: String,
+    /// That program's file; `None` if there is none by that name, and once
+    /// the task has exited.
+    program: Option<Arc<text::Program>>,
     /// The command name (`/proc/self/comm`, the `stat`/`status` name field, and
     /// what `PR_GET_NAME` returns). Initialized to the executable's basename at
     /// `execve`/boot, truncated to 15 bytes; `PR_SET_NAME`/`pthread_setname_np`
@@ -878,6 +882,7 @@ impl Default for ProcInfo {
             alarm_deadline: None,
             alarm_interval_ns: 0,
             exe: String::new(),
+            program: None,
             comm: String::new(),
             cmdline: Vec::new(),
             auxv: Vec::new(),
@@ -2373,6 +2378,8 @@ pub struct Kernel {
     cgroup_mounted: std::sync::atomic::AtomicBool,
     /// `/proc` for calls not yet known to look at it.
     unseen_proc: namei::UnseenProc,
+    /// The files that are written, and the programs that run.
+    text: text::TextFiles,
     /// Descriptors that may be open at once across the VM
     /// (see [`crate::limits::Limits::open_files`]).
     max_open_files: AtomicUsize,
@@ -3298,6 +3305,7 @@ impl Kernel {
             max_tasks: AtomicUsize::new(limits.tasks as usize),
             cgroup_mounted: std::sync::atomic::AtomicBool::new(cgroup_mounted),
             unseen_proc: namei::UnseenProc::new(),
+            text: text::TextFiles::default(),
             max_open_files: AtomicUsize::new(limits.open_files as usize),
             seccomp_logged: std::sync::atomic::AtomicU32::new(seccomp::DEFAULT_LOGGED),
             mmap_min_addr: AtomicU64::new(DEFAULT_MMAP_MIN_ADDR),
@@ -3591,6 +3599,17 @@ impl Kernel {
         self.seed.exe = path.into();
     }
 
+    /// Hold the file the first process runs, by its own name.
+    fn hold_first_program(&self, info: &mut ProcInfo) {
+        let mut vfs = self.vfs.lock().unwrap();
+        if let Some(exe) = vfs.follow(&info.exe)
+            && let Some(program) = self.run_program(&mut vfs, &exe)
+        {
+            info.exe = exe;
+            info.program = Some(program);
+        }
+    }
+
     /// Set pid 1's launch `argv`, backing `/proc/self/cmdline` and the initial
     /// `comm` (`argv[0]`'s basename). Later `execve`s refresh both themselves.
     pub fn set_cmdline<I, S>(&mut self, argv: I)
@@ -3654,6 +3673,7 @@ impl Kernel {
         let smp = self.resources.max_cpus() > 1;
         self.resources.attach(&mem.allocator(), &mem.phys_arc());
         let mut info = std::mem::take(&mut self.seed);
+        self.hold_first_program(&mut info);
         let mut vcpu = vcpu;
         info.auxv = Self::start_first(vcpu.as_mut(), &mut mem, &mut info);
         {
@@ -4124,6 +4144,7 @@ impl Kernel {
         // Its memory can be resized as it's pumped (its CPUs can't: one).
         self.resources.attach(&mem.allocator(), &mem.phys_arc());
         let mut info = std::mem::take(&mut self.seed);
+        self.hold_first_program(&mut info);
         let sh = self.shared.get_mut().unwrap();
         info.pid = 1;
         info.serial = next_task_serial();
@@ -8690,12 +8711,8 @@ impl Kernel {
         let (mut abs, mut argv) = (abs.to_string(), argv);
         let mut depth = 0;
         let elf = loop {
-            // Only a regular file the caller may execute runs (root needs an
-            // execute bit too): a memfd made with MFD_NOEXEC_SEAL doesn't.
-            match vfs.stat(&abs) {
-                Some(a) if a.kind == NodeKind::File && self.may_exec(vfs, cx, &a, &abs) => {}
-                Some(_) => return Some(err(Errno::EACCES)),
-                None => return Some(err(Errno::ENOENT)),
+            if let Err(e) = self.open_exec(vfs, cx, &abs) {
+                return Some(e);
             }
             let data = match self.read_image(vfs, &abs) {
                 Ok(data) => data,
@@ -8773,10 +8790,8 @@ impl Kernel {
                     Ok(p) => p,
                     Err(e) => return Some(e),
                 };
-                if let Some(a) = vfs.stat(&interp)
-                    && (a.kind != NodeKind::File || !self.may_exec(vfs, cx, &a, &interp))
-                {
-                    return Some(err(Errno::EACCES));
+                if let Err(e) = self.open_exec(vfs, cx, &interp) {
+                    return Some(e);
                 }
                 let interp_elf = match self.read_image(vfs, &interp) {
                     Ok(elf) => elf,
@@ -8804,6 +8819,7 @@ impl Kernel {
         let spec = ProcessSpec { argv, envp };
         // Point of no return. Record the new program image for `/proc/self/exe`.
         cx.cur.exe = abs.to_string();
+        cx.cur.program = self.run_program(vfs, abs);
         // The process's other threads end here, and this one becomes the
         // process (Linux's `de_thread`).
         let old_tid = cx.cur.pid;
@@ -9771,6 +9787,7 @@ impl Kernel {
             d.thread_exited();
         }
         ptimer::exit_timers(sh, cx);
+        cx.cur.program = None;
         let ctid = cx.cur.clear_child_tid;
         let mm = cx.cur.mm;
         if ctid != 0 {
@@ -11313,6 +11330,9 @@ impl Kernel {
                 return e;
             }
             if let Err(e) = Self::may_truncate_flagged(&a, true) {
+                return e;
+            }
+            if let Err(e) = self.deny_write(vfs, cx, &abs, &a) {
                 return e;
             }
             // A file already that long is left as it is, its times too:
@@ -13146,6 +13166,13 @@ impl Kernel {
         {
             return e;
         }
+        let writes = flags & (O_ACCMODE | O_TRUNC) != 0;
+        if writes
+            && let Some(node) = &found
+            && let Err(e) = self.deny_write(vfs, cx, &abs, node)
+        {
+            return e;
+        }
         let mut truncated = false;
         match found {
             None => {
@@ -13190,8 +13217,12 @@ impl Kernel {
         } else {
             let offset = FileOffset::new(0);
             offset.set_noatime(flags & fileattr::O_NOATIME != 0);
+            let path = vfs.open_path(&abs);
+            if flags & O_ACCMODE != 0 {
+                self.count_writer(&path, &attrs);
+            }
             cx.cur.fds.alloc(Fd::File {
-                path: vfs.open_path(&abs),
+                path,
                 offset,
                 readable: flags & O_ACCMODE != 1, // not O_WRONLY
                 writable: flags & O_ACCMODE != 0, // O_WRONLY or O_RDWR

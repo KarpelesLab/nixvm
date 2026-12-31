@@ -22,6 +22,7 @@
 //! [`MountTable::is_open`] first. What is removed regardless (a directory)
 //! keeps only the attributes it had.
 
+use std::any::Any;
 use std::collections::BTreeMap;
 use std::io;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
@@ -39,6 +40,8 @@ pub struct OpenPath(Arc<Open>);
 
 struct Open {
     at: Mutex<At>,
+    /// What goes when this does ([`OpenPath::keep`]).
+    kept: OnceLock<Arc<dyn Any + Send + Sync>>,
 }
 
 #[derive(Clone)]
@@ -104,6 +107,12 @@ impl OpenPath {
         self.0.at.lock().unwrap().removed.clone()
     }
 
+    /// Keep `guard` for as long as any clone of this, or a hold of the same
+    /// file made of it ([`MountTable::open_in`]), is left. (Only the first.)
+    pub(crate) fn keep(&self, guard: Arc<dyn Any + Send + Sync>) {
+        let _ = self.0.kept.set(guard);
+    }
+
     /// The mount namespace its path is in.
     #[must_use]
     pub fn ns(&self) -> u32 {
@@ -165,6 +174,7 @@ impl From<&str> for OpenPath {
                 parent: None,
                 covered: None,
             }),
+            kept: OnceLock::new(),
         }))
     }
 }
@@ -323,7 +333,10 @@ impl MountTable {
             .place
             .as_ref()
             .map(|(fs, rel)| (Arc::as_ptr(fs).cast::<()>() as usize, rel.clone()));
-        let open = Arc::new(Open { at: Mutex::new(at) });
+        let open = Arc::new(Open {
+            at: Mutex::new(at),
+            kept: file.0.kept.clone(),
+        });
         if let Some(key) = key {
             self.reach(&open, false);
             self.open.add(key, &open);
@@ -464,6 +477,7 @@ impl MountTable {
                 covered: None,
                 ..at.clone()
             }),
+            kept: OnceLock::new(),
         });
         let key = (Arc::as_ptr(fs).cast::<()>() as usize, dir.to_string());
         self.open.add(key, &open);

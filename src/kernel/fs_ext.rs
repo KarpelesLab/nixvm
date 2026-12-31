@@ -13,6 +13,7 @@ use crate::fs::{MountTable, NodeKind, OpenPath, TaskPart};
 use crate::vcpu::GuestMemory;
 
 use super::namei::{Detour, Opening};
+use super::orphan::ORPHAN_PREFIX;
 use super::{AT_FDCWD, Fd, Kernel, ServiceCtx, Shared, err, io_errno, read_path, stat};
 
 mod overlay;
@@ -765,6 +766,38 @@ impl Kernel {
         }
     }
 
+    /// The links of another task's `/proc` directory that lead to a file by
+    /// what they read as no path leads to, and that file.
+    fn hidden_links_of(
+        cx: &ServiceCtx,
+        info: &super::ProcInfo,
+        fds: &super::FdTable,
+        dirs: [(&str, Option<&OpenPath>); 2],
+    ) -> Vec<(String, OpenPath)> {
+        // (The running task's own are known to the lookup, and paths in
+        // another mount namespace lead elsewhere here.)
+        if info.tgid == cx.cur.tgid || info.ns.mnt != cx.cur.ns.mnt {
+            return Vec::new();
+        }
+        let hidden = |p: &str| p.contains(ORPHAN_PREFIX) || super::memfd_display(p).is_some();
+        let exe = info.exe_path();
+        let exe = hidden(&exe).then(|| ("exe".to_string(), exe.as_str().into()));
+        let fds = fds.iter().filter_map(|(n, fd)| match fd {
+            Fd::File { path, .. } | Fd::Dir { path, .. }
+                if hidden(&path.get()) || path.removed().is_some() =>
+            {
+                Some((format!("fd/{n}"), path.clone()))
+            }
+            _ => None,
+        });
+        // (Removed, or with something mounted over it.)
+        let dirs = dirs.into_iter().filter_map(|(link, dir)| {
+            let dir = dir.filter(|d| *d.shown() != *d.get() || d.removed().is_some())?;
+            Some((link.to_string(), dir.clone()))
+        });
+        exe.into_iter().chain(fds).chain(dirs).collect()
+    }
+
     /// [`Self::proc_self_live`] of task `info`, with these descriptors and
     /// directories, for the running one to read.
     fn proc_task_live(
@@ -800,7 +833,8 @@ impl Kernel {
             mounts: Vec::new(),
             comm: info.comm.clone(),
             cmdline: info.cmdline.clone(),
-            exe: Self::as_seen_from_root(cx, &info.exe),
+            exe: Self::as_seen_from_root(cx, &self.open_name(&info.exe_path())),
+            held: Self::hidden_links_of(cx, info, fds, [("cwd", cwd), ("root", root)]),
             cwd: shown(cwd),
             root: shown(root),
             pid: self.visible_pid(cx, info.tgid) as u32,
@@ -816,7 +850,15 @@ impl Kernel {
             tracer: self.visible_pid(cx, info.tracer()) as u32,
             fds: fds
                 .iter()
-                .map(|(n, fd)| (n as u32, Self::as_seen_from_root(cx, &fd_link_target(fd))))
+                .map(|(n, fd)| {
+                    let to = match fd {
+                        Fd::File { path, .. } if path.get().contains(ORPHAN_PREFIX) => {
+                            self.open_name(&path.get())
+                        }
+                        _ => fd_link_target(fd),
+                    };
+                    (n as u32, Self::as_seen_from_root(cx, &to))
+                })
                 .collect(),
             auxv: info.auxv.clone(),
             arch: Some(self.arch),
