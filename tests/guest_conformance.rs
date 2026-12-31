@@ -92,6 +92,7 @@ const PROGRAMS: &[&str] = &[
     "same_file",
     "path_errors",
     "busy_text",
+    "oom_busy",
 ];
 
 /// i386 programs (`gcc -m32 -static`), which the VM runs as ELFCLASS32

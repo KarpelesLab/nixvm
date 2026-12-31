@@ -4449,8 +4449,10 @@ impl Kernel {
         }
         // A memory cgroup refused memory the kernel needed for the task (a
         // buffer it wrote to, a page it copied): Linux's out-of-memory kill.
-        if !matches!(flow, Serviced::Ended)
-            && let Some(slot) = mem.take_memcg_oom()
+        // (Taken in any case: left by a task that ended, it was taken for the
+        // next one's on this CPU.)
+        if let Some(slot) = mem.take_memcg_oom()
+            && !matches!(flow, Serviced::Ended)
             && self.memcg_oom(cx, slot)
         {
             // (Where it is — its call done, or waiting — with the kill

@@ -55,6 +55,8 @@ loops and files, with a slash or a dot after it, `/proc`'s links) and compares
 the errors with the ones Linux 6.18 gave, which are in `path_errors.h`. After a
 change of its shapes or calls, write those anew:
 `unshare -Urmpf --mount-proc ./path_errors print`, below the header's first line.
+`oom_busy` wants root and a cgroup2 it can mount: a process past its `memory.max` is killed, however busy the other CPUs are.
+
 `busy_text` runs as anyone: when a program can't be written and a file that is
 written can't be run (`ETXTBSY`), which 6.11 and 6.12 did otherwise.
 `userns_caps` and `sandbox_fs` run as anyone, making their own user namespaces;

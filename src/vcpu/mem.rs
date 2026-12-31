@@ -1019,14 +1019,15 @@ impl GuestMemory {
         self.memcg = slot;
     }
 
-    /// The memory cgroup whose `memory.max` refused a frame since the last
-    /// call, if one did.
+    /// The memory cgroup whose `memory.max` refused this thread a frame since
+    /// its last call, if one did.
     #[must_use]
     pub fn take_memcg_oom(&self) -> Option<u16> {
         self.fa.lock().unwrap().take_memcg_oom()
     }
 
-    /// Whether the frame pool ran dry for an allocation since the last call:
+    /// Whether the frame pool ran dry for an allocation of this thread's since
+    /// its last call:
     /// none free and nothing to reclaim — the whole guest out of memory, as
     /// opposed to a memory cgroup at its `memory.max`.
     #[must_use]

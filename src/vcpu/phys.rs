@@ -41,6 +41,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::os::fd::{BorrowedFd, OwnedFd};
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::thread::ThreadId;
 
 /// Frame size — the guest page size, 4 KiB. A physical frame is one of these.
 const FRAME: u64 = PAGE_SIZE;
@@ -632,11 +633,14 @@ pub struct FrameAllocator {
     /// space allocating, set as it takes the allocator.
     pub charge_to: u16,
     /// The memory cgroup whose `memory.max` last refused a frame, until
-    /// [`Self::take_memcg_oom`] collects it.
-    oom: Option<u16>,
-    /// The pool itself had no frame for an allocation (none free, nothing to
-    /// reclaim), until [`Self::take_exhausted`] collects it.
-    exhausted: bool,
+    /// [`Self::take_memcg_oom`] collects it: one for each thread that was
+    /// refused. With several CPUs another task's step would otherwise collect
+    /// it first, and the one refused, finding nothing, took its page fault
+    /// for a wild access.
+    oom: Vec<(ThreadId, u16)>,
+    /// The threads for whose allocation the pool itself had no frame (none
+    /// free, nothing to reclaim), until [`Self::take_exhausted`] collects it.
+    exhausted: Vec<ThreadId>,
     /// Bit `slot % 64` is set while memory cgroup `slot` has a batch charged
     /// past `memory.high` waiting for [`Self::take_over_high`]; shared outside
     /// the lock so an interpreter can notice and hand the task to the kernel.
@@ -848,8 +852,8 @@ impl FrameAllocator {
             owner: vec![0; nframes],
             memcgs: vec![Memcg::ROOT],
             charge_to: 0,
-            oom: None,
-            exhausted: false,
+            oom: Vec::new(),
+            exhausted: Vec::new(),
             due: Arc::new(AtomicU64::new(0)),
             cache: FileCache::default(),
             zero_page: None,
@@ -1059,7 +1063,9 @@ impl FrameAllocator {
             {
                 self.memcgs[full].max_events += 1;
                 if oom {
-                    self.oom = Some(full as u16);
+                    let me = std::thread::current().id();
+                    self.oom.retain(|&(t, _)| t != me);
+                    self.oom.push((me, full as u16));
                 }
                 return false;
             }
@@ -1594,17 +1600,27 @@ impl FrameAllocator {
         self.memcgs.get(slot as usize).copied()
     }
 
-    /// The memory cgroup whose `memory.max` refused a frame since the last
-    /// call, if one did.
+    /// The memory cgroup whose `memory.max` refused this thread a frame since
+    /// its last call, if one did.
     pub fn take_memcg_oom(&mut self) -> Option<u16> {
-        self.oom.take()
+        if self.oom.is_empty() {
+            return None;
+        }
+        let me = std::thread::current().id();
+        let at = self.oom.iter().position(|&(t, _)| t == me)?;
+        Some(self.oom.swap_remove(at).1)
     }
 
-    /// Whether the pool ran out of frames for an allocation since the last
-    /// call: the whole guest is out of memory (what Linux's global
+    /// Whether the pool ran out of frames for an allocation of this thread's
+    /// since its last call: the whole guest is out of memory (what Linux's global
     /// out-of-memory killer answers), as opposed to one memory cgroup.
     pub fn take_exhausted(&mut self) -> bool {
-        std::mem::take(&mut self.exhausted)
+        if self.exhausted.is_empty() {
+            return false;
+        }
+        let me = std::thread::current().id();
+        let at = self.exhausted.iter().position(|&t| t == me);
+        at.map(|i| self.exhausted.swap_remove(i)).is_some()
     }
 
     /// Validate `pa`, returning its frame number, or `None` if `pa` is not
@@ -1637,7 +1653,10 @@ impl FrameAllocator {
     pub fn alloc(&mut self, phys: &PhysMem) -> Option<u64> {
         self.make_room(1);
         if self.free_list.is_empty() || !self.use_reserve && self.free_list.len() <= self.reserve {
-            self.exhausted = true;
+            let me = std::thread::current().id();
+            if !self.exhausted.contains(&me) {
+                self.exhausted.push(me);
+            }
             return None;
         }
         if !self.charge(self.charge_to) {
@@ -2000,6 +2019,36 @@ mod tests {
         // The very next alloc reuses the just-freed frame (LIFO).
         let b = alloc.alloc(&phys).unwrap();
         assert_eq!(a, b, "freed frame is reused");
+    }
+
+    /// Whoever was refused memory hears of it, whatever other CPUs ask
+    /// meanwhile.
+    #[test]
+    fn a_refused_allocation_is_told_to_the_thread_that_made_it() {
+        fn elsewhere<T: Send>(f: impl FnOnce() -> T + Send) -> T {
+            std::thread::scope(|s| s.spawn(f).join().unwrap())
+        }
+        let (phys, mut fa) = pool(8);
+        let a = fa.memcg_new(0).unwrap();
+        let b = fa.memcg_new(0).unwrap();
+        fa.memcg_set_limits(a, 0, 0);
+        fa.memcg_set_limits(b, 0, 0);
+        fa.charge_to = a;
+        assert_eq!(fa.alloc(&phys), None);
+        assert_eq!(elsewhere(|| fa.take_memcg_oom()), None);
+        elsewhere(|| {
+            fa.charge_to = b;
+            assert_eq!(fa.alloc(&phys), None);
+            assert_eq!(fa.take_memcg_oom(), Some(b));
+        });
+        assert_eq!(fa.take_memcg_oom(), Some(a));
+        assert_eq!(fa.take_memcg_oom(), None);
+
+        fa.charge_to = 0;
+        while fa.alloc(&phys).is_some() {}
+        assert!(!elsewhere(|| fa.take_exhausted()));
+        assert!(fa.take_exhausted());
+        assert!(!fa.take_exhausted());
     }
 
     #[test]
