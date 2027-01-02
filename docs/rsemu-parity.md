@@ -40,12 +40,11 @@ are reached through a 256 MiB window of device pages assigned on demand
 
 `LDREX`/`STREX` are the core's own: cores that share a space share its
 exclusive monitor, and a store-exclusive to RAM is a compare-exchange made
-under the same guard as other cores' plain stores. nixvm adds one flag per
-core, so that entering the kernel clears the reservation as an exception
-return does on Linux (the core has no host-side `CLREX`). In the high
-window a store-exclusive is a device write: serialized against other
-store-exclusives and broken by other cores' stores, without the
-compare-exchange.
+under the same guard as other cores' plain stores. On AArch32, nixvm calls
+`Arm::clear_exclusive` when the kernel takes over and when a core sees that
+the high window has been recycled. In the high window a store-exclusive
+is a device write. The core serializes it with other store-exclusives
+without a compare-exchange. Other cores' stores break the reservation.
 
 ### Guest CPU models
 
@@ -422,8 +421,9 @@ the builds taking turns):
 
   Programs that run much code once are two to seven times **slower**: each
   process starts with nothing translated.
-- **What holds the engine back on `apt`** (parsing the package lists, 3.8
-  billion instructions, counted in an instrumented copy of the core):
+- **Profiling `apt` on arm 0.4.28** showed where the engine spent time
+  parsing package lists. An instrumented core counted 3.8 billion
+  instructions.
   - Loads and stores in blocks are calls into the core. rsemu gives blocks
     direct access only in an address space that never had a second core,
     and a VM's AArch32 cores share one, so from the first `fork` on there
@@ -436,6 +436,11 @@ the builds taking turns):
   - 820 million instructions (21 %) are interpreted because a run that
     ended within six instructions bars its first address from translation
     for the next 255 visits, and an unaligned access there is enough.
+- **AArch32 data TLB misses with arm 0.4.35** can be resolved inside a
+  translated block. nixvm's `Mmu::translate_direct` uses the same page
+  tables, access checks and high window as the ordinary translation path.
+  A failed check or a full window falls back to ordinary translation so
+  that the kernel sees the fault or recycles the window.
 - **AArch64 and x86-64 gain on code that runs for long** (three to
   thirteen times on aarch64, one and a half to seven on x86-64), **and
   lose on processes that don't**: a core starts with an empty cache, a
@@ -547,7 +552,7 @@ cargo test --release --lib rsemu::parity::speed -- --ignored --nocapture
 | x86 differences from a CPU: misaligned SSE operands, `FRSTOR`'s reserved bits, 16-bit `BSWAP`, over-wide `SHRD` | [#332](https://github.com/rsemu/rsemu/issues/332) fixed in x86 0.4.9 |
 | armhf userlands are Thumb-2 and run on the interpreter | [#333](https://github.com/rsemu/rsemu/issues/333): Thumb-2 blocks translate since arm 0.4.19, with loads, stores, multiplies, table branches and PC writes since 0.4.20. Chained blocks and direct memory access since 0.4.22, VFP since 0.4.24, NEON by 0.4.28. nixvm issue #39's. The measurements are under "Speed" and "Translating engines" above. |
 
-### Known gaps (x86 0.4.13, arm 0.4.28, core 0.2.17)
+### Known gaps (x86 0.4.13, arm 0.4.35, core 0.2.22)
 
 | Area | What differs |
 | --- | --- |
@@ -555,6 +560,5 @@ cargo test --release --lib rsemu::parity::speed -- --ignored --nocapture
 | x86 beyond the default sample | 40 000 cases against this host's CPU (`NIXVM_X86_DIFF_CASES=40000 NIXVM_X86_DIFF_ORACLE=native`) mismatch on 20: `ENTER` faults where the CPU runs it (9), `LEAVE` with `SIGSEGV` where the CPU raises `SIGBUS` (10), and one is the host's own SSE4a store. `LEA` with a register operand and a 32-bit `CMPXCHG` that doesn't match went with rsemu-cpu-x86 0.4.13. Not reported yet. |
 | AArch32 extensions | No half-precision arithmetic in the A-profile core. |
 | AArch32 physical addresses | 32 bits, no LPAE: a pool above 4 GiB needs the high window, where a store-exclusive is not a compare-exchange. A 32-bit ARM program is not told of `lpae` either (arm64 tells every one): the bit promises an `ldrd` and `strd` that are one access, and the core's are two word accesses. |
-| Host-side `CLREX` | Neither ARM core lets the embedder clear the exclusive reservation; nixvm vetoes through the global-monitor seam instead. |
-| A-profile translation | The optional translating engine covers ARM and Thumb-2 blocks, NEON and VFP included ([#333](https://github.com/rsemu/rsemu/issues/333)), but makes memory accesses by calls into the core once a VM has forked and leaves a fifth of `apt`'s instructions to the interpreter: "What holds the engine back" above. |
+| A-profile translation | The optional translating engine covers ARM and Thumb-2 blocks, NEON and VFP included ([#333](https://github.com/rsemu/rsemu/issues/333)), but short-lived processes still pay to translate code they run only once. See "Translating engines" above. |
 | Code another writer changes | The AArch64 and x86 translating engines keep a block until the core itself stores into its source (the A64 engine compares the guest-physical page of each store): a store by another core or by the embedder is not seen, and neither is `IC IVAU`. nixvm drops a core's blocks when its kernel changed code and when another thread of the process ran; a process that writes code another process runs from shared memory is not covered. A write notification from the address space, or an invalidation an embedder can ask of a core by physical page, would lift it. |

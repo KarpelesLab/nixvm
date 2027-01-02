@@ -182,7 +182,7 @@ compcol = { version = "0.8.3", default-features = false, features = [
 minicbor = { version = "2", default-features = false, features = ["alloc"] }
 # Only the CPU cores and their execution and floating-point support.
 rsemu-core = { version = "0.2.17", features = ["ram-host"] }
-rsemu-cpu-arm = { version = "0.4.28", features = ["cpu-arm-a64", "cpu-arm-aprofile-neon"] }
+rsemu-cpu-arm = { version = "0.4.35", features = ["cpu-arm-a64", "cpu-arm-aprofile-neon"] }
 rsemu-cpu-x86 = { version = "0.4.13", features = ["cpu-x86"] }
 
 # Userspace TCP/IP (virtual TCP engine + client), gated behind `tunnel`. On

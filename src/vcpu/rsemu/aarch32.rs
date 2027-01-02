@@ -60,11 +60,7 @@
 //! against each other and broken by other cores' stores, without the
 //! compare-exchange.
 //!
-//! What nixvm adds is [`Port`], a per-core flag behind the core's
-//! global-monitor seam: Linux clears the monitor on every return to user
-//! mode, the core has no call for that, so a load-exclusive raises the flag,
-//! a store-exclusive needs it, and the kernel taking over ([`A32::left`])
-//! lowers it.
+//! The kernel drops the task reservation through Arm::clear_exclusive.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -73,12 +69,11 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock, Weak};
 use rsemu_core::error::BusError;
 use rsemu_core::exec::{Access, Exit as CoreExit, ExitMask, ExitReason, ExitingCore};
 use rsemu_core::space::{
-    AccessConstraints, AddressSpace, MemAttrs, MemOps, MemResult, RamStore, Region, RequesterId,
+    AccessConstraints, AddressSpace, MemAttrs, MemOps, MemResult, RamStore, Region,
 };
 use rsemu_cpu_arm::aprofile::cp::{
     AccessKind, Fault, Mmu, Pa, PhysMem as DescriptorMem, Regime, Va,
 };
-use rsemu_cpu_arm::aprofile::monitor::GlobalMonitor;
 use rsemu_cpu_arm::aprofile::vfp::VfpRegs;
 use rsemu_cpu_arm::aprofile::{Arm, Config, fault_detail, psr};
 
@@ -478,6 +473,10 @@ impl Tables {
 }
 
 impl Mmu for Tables {
+    fn translate_direct(&self, va: Va, kind: AccessKind, privileged: bool) -> Option<Pa> {
+        let at = self.check(va.0, kind, privileged).ok()?;
+        self.pa(at, false).ok()
+    }
     fn regime(&self) -> Regime {
         Regime {
             generation: self.stamp.load(Ordering::Acquire) as u32,
@@ -519,32 +518,6 @@ impl Mmu for Tables {
     }
 }
 
-/// What nixvm adds to the core's exclusive monitors: whether a
-/// load-exclusive has run since the kernel last took over.
-#[derive(Debug, Default)]
-struct Port {
-    armed: AtomicBool,
-}
-
-impl Port {
-    /// The next store-exclusive fails.
-    fn clear(&self) {
-        self.armed.store(false, Ordering::Relaxed);
-    }
-}
-
-impl GlobalMonitor for Port {
-    fn mark(&self, _requester: RequesterId, _pa: u64, _size: u32) {
-        self.armed.store(true, Ordering::Relaxed);
-    }
-
-    fn store_exclusive(&self, _requester: RequesterId, _pa: u64, _size: u32) -> bool {
-        self.armed.swap(false, Ordering::Relaxed)
-    }
-
-    fn observe_store(&self, _requester: RequesterId, _pa: u64, _size: u32) {}
-}
-
 /// `CPSR` bits a user task may hold (Linux's `valid_user_regs`): the flags,
 /// `Q`, `IT`, `GE`, `E` and `T`; the mode is always User.
 const CPSR_USER: u32 = 0xF800_0000 // NZCVQ
@@ -578,7 +551,6 @@ pub(super) struct A32 {
     // Before `tables`, which keeps the pool its address space maps.
     cpu: Arm,
     tables: Arc<Tables>,
-    port: Arc<Port>,
     pools: Arc<Pools>,
     /// The high window's epoch the core's TLB was filled in.
     epoch: AtomicU64,
@@ -618,14 +590,11 @@ impl A32 {
         });
         #[cfg(not(feature = "rsemu-jit"))]
         let _ = engine;
-        let port = Arc::new(Port::default());
-        cpu.attach_global_monitor(Arc::clone(&port) as Arc<dyn GlobalMonitor>);
         cpu.set_exit_mask(ExitMask::USER.with(ExitReason::BREAKPOINT));
         cpu.enter_user_mode();
         Self {
             cpu,
             tables: Arc::new(Tables::new()),
-            port,
             pools,
             epoch: AtomicU64::new(0),
             engine,
@@ -706,7 +675,7 @@ impl A32 {
         let epoch = high.epoch.load(Ordering::Acquire);
         if self.epoch.swap(epoch, Ordering::Relaxed) != epoch {
             self.tables.stamp.fetch_add(1, Ordering::Release);
-            self.port.clear();
+            self.cpu.clear_exclusive();
         }
         f()
     }
@@ -785,7 +754,7 @@ impl A32 {
     /// The run ended and the kernel takes over: an exception return clears
     /// the exclusive monitor.
     pub(super) fn left(&self) {
-        self.port.clear();
+        self.cpu.clear_exclusive();
     }
 
     /// What a core exit means to nixvm's kernel. A syscall leaves
