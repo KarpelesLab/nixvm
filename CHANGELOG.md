@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.4](https://github.com/KarpelesLab/nixvm/compare/v0.1.3...v0.1.4) - 2027-01-02
+
+### Other
+
+- Resolve armhf data TLB misses inside translated blocks
+- Kill a process past its memory cgroup's limit when other CPUs are busy too, rather than have it die of a segmentation fault: a refused allocation is noted for the thread that made it, where another task's step could collect the note first
+
 ## [0.1.3](https://github.com/KarpelesLab/nixvm/compare/v0.1.2...v0.1.3) - 2026-12-31
 
 ### Other
